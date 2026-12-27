@@ -56,7 +56,7 @@
       font-size: 0.7rem; line-height: 1; opacity: 0.55; pointer-events: none;
     }
 
-    /* 書きモード用コンテナ・4本罫線・キャンバス */
+    /* 書きモード用コンテナ・4本罫線・フォント文字レイヤー・キャンバス */
     .write-area {
       width: 100%; height: 100%; background-color: var(--write-bg); border-radius: 16px;
       position: relative; overflow: hidden; border: 2px solid transparent;
@@ -76,11 +76,25 @@
       stroke: var(--baseline-red); stroke-width: 1.5; opacity: 0.9;
     }
 
-    #drawCanvas { position: absolute; inset: 0; width: 100%; height: 100%; touch-action: none; cursor: crosshair; }
+    .typed-layer {
+      position: absolute; inset: 0; pointer-events: none; z-index: 1;
+    }
+    .typed-char {
+      position: absolute;
+      font-family: "Zen Kaku Gothic New", sans-serif;
+      font-weight: 700;
+      color: var(--text-color);
+      line-height: 1;
+      transform: translateY(-80%);
+      user-select: none;
+      transition: opacity 0.12s ease;
+    }
+
+    #drawCanvas { position: absolute; inset: 0; width: 100%; height: 100%; touch-action: none; cursor: crosshair; z-index: 2; }
 
     .ocr-status {
       position: absolute; top: 8px; right: 12px; font-size: 0.85rem; color: var(--line-color);
-      pointer-events: none; opacity: 0.85;
+      pointer-events: none; opacity: 0.85; z-index: 3;
     }
 
     .content-area { flex: 2; padding: 0 16px 16px; overflow-y: auto; display: flex; flex-direction: column; gap: 12px; position: relative; }
@@ -122,16 +136,17 @@
   <div class="header-area">
     <div id="mainDisplay" class="title-card">
       <span id="notebookTitleText"></span>
-      <span id="versionTag" class="version-tag">v1.0.0</span>
+      <span id="versionTag" class="version-tag">v1.0.4</span>
     </div>
     <div id="writeArea" class="write-area">
-      <!-- 4本罫線（間隔狭め・細かい点線、下から2本目が赤実線） -->
+      <!-- 4本罫線（y: 32, 44, 56[赤実線], 68） -->
       <svg class="guidelines-svg" viewBox="0 0 100 100" preserveAspectRatio="none">
         <line x1="5" y1="32" x2="95" y2="32" class="dash-line" vector-effect="non-scaling-stroke" />
         <line x1="5" y1="44" x2="95" y2="44" class="dash-line" vector-effect="non-scaling-stroke" />
         <line x1="5" y1="56" x2="95" y2="56" class="base-line" vector-effect="non-scaling-stroke" />
         <line x1="5" y1="68" x2="95" y2="68" class="dash-line" vector-effect="non-scaling-stroke" />
       </svg>
+      <div id="typedLayer" class="typed-layer"></div>
       <canvas id="drawCanvas"></canvas>
       <div id="ocrStatus" class="ocr-status"></div>
     </div>
@@ -152,8 +167,9 @@
     let headerPressTimer = null, isHeaderLongPress = false;
     let importantMap = JSON.parse(localStorage.getItem('importantWordsMap') || '{}');
 
-    // キャンバス・OCR用
+    // キャンバス・フォント変換・認識用
     const writeAreaEl = document.getElementById('writeArea');
+    const typedLayerEl = document.getElementById('typedLayer');
     const canvas = document.getElementById('drawCanvas');
     const ctx = canvas.getContext('2d');
     const ocrStatusEl = document.getElementById('ocrStatus');
@@ -163,11 +179,18 @@
     const PEN_WIDTH = 2.2;
     const SCRUB_RADIUS = 16;
 
+    // 確定したフォント文字の配列: { id, char, x, y, width, height, strokes }
+    let typedChars = [];
+    let nextCharId = 1;
+
+    // 現在描画中のストローク群（1文字分としてまとめる単位）
+    let currentStrokes = []; // 各ストロークは [{x, y}, ...]
+    let activeStroke = null;
     let isDrawing = false, hasMoved = false, isScrubbing = false;
     let prevPt = null, prevMidPt = null;
-    let strokePoints = [];
+    let scrubTrack = [];
     let writePressTimer = null, isWriteLongPress = false;
-    let ocrTimer = null, isRecognizing = false, hasInk = false, ocrWorker = null;
+    let commitTimer = null, isRecognizing = false, ocrWorker = null;
 
     function loadDataWithJSONP() {
       const docId = SPREADSHEET_URL.match(/\/d\/([^\/]+)/)?.[1];
@@ -232,7 +255,7 @@
       if (e) e.stopPropagation();
       isStudyMode = false;
       isWriteMode = false;
-      clearTimeout(ocrTimer);
+      clearTimeout(commitTimer);
       const container = document.getElementById('listContent');
       container.innerHTML = '';
       document.getElementById('meaningTapLeft').style.display = document.getElementById('meaningTapRight').style.display = 'none';
@@ -326,7 +349,7 @@
       writeAreaEl.classList.remove('correct-flash', 'press-gray');
 
       if (isWriteMode) {
-        clearCanvas();
+        clearAllWriteContent();
         visibleMeaningCount = wordData.validMeanings.length;
       } else {
         visibleMeaningCount = fullMeanings ? wordData.validMeanings.length : 0;
@@ -430,7 +453,7 @@
       visibleMeaningCount < activeWords[currentWordIndex].validMeanings.length ? (visibleMeaningCount++, renderMeanings()) : goToNextWord();
     }
 
-    // --- 書きモード キャンバス描画（滑らか曲線・細ペン・部分消去）＆全消し＆長押しメニュー復帰 ---
+    // --- 書きモード キャンバス＆フォント変換＆スクラブ消しゴム ---
     function resizeCanvas() {
       const rect = writeAreaEl.getBoundingClientRect();
       const dpr = window.devicePixelRatio || 1;
@@ -439,16 +462,24 @@
       ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
       ctx.lineCap = 'round';
       ctx.lineJoin = 'round';
+      renderTypedChars();
     }
     window.addEventListener('resize', () => { if (isWriteMode) resizeCanvas(); });
 
-    function clearCanvas() {
+    function clearStrokeCanvasOnly() {
       const rect = writeAreaEl.getBoundingClientRect();
       ctx.clearRect(0, 0, rect.width, rect.height);
-      hasInk = false;
-      strokePoints = [];
+      currentStrokes = [];
+      activeStroke = null;
+    }
+
+    function clearAllWriteContent() {
+      clearStrokeCanvasOnly();
+      typedChars = [];
       isScrubbing = false;
-      clearTimeout(ocrTimer);
+      scrubTrack = [];
+      clearTimeout(commitTimer);
+      renderTypedChars();
       ocrStatusEl.innerText = '';
     }
 
@@ -459,15 +490,53 @@
 
     const getInkColor = () => getComputedStyle(document.body).getPropertyValue('--text-color').trim() || '#000';
 
-    function hasAnyInk() {
-      const imgData = ctx.getImageData(0, 0, canvas.width, canvas.height).data;
-      for (let i = 3; i < imgData.length; i += 16) {
-        if (imgData[i] > 10) return true;
-      }
-      return false;
+    // 4本罫線の赤ベースラインY座標（SVGの y="56" に相当）
+    function getBaselineY() {
+      return writeAreaEl.getBoundingClientRect().height * 0.56;
     }
 
-    // くしゃくしゃ（同じ周辺を短時間で複数回往復・交差）しているか判定
+    // 確定済みフォント文字の描画（x座標順に並べる）
+    function renderTypedChars() {
+      typedChars.sort((a, b) => a.x - b.x);
+      typedLayerEl.innerHTML = '';
+      const baselineY = getBaselineY();
+      const fontSize = Math.max(28, Math.min(48, writeAreaEl.getBoundingClientRect().height * 0.26));
+
+      typedChars.forEach(item => {
+        const span = document.createElement('span');
+        span.className = 'typed-char';
+        span.dataset.charId = item.id;
+        span.innerText = item.char;
+        span.style.left = `${item.x}px`;
+        span.style.top = `${baselineY}px`;
+        span.style.fontSize = `${fontSize}px`;
+        item.width = fontSize * 0.62;
+        item.height = fontSize * 0.9;
+        typedLayerEl.appendChild(span);
+      });
+
+      updateRecognizedDisplay();
+    }
+
+    function updateRecognizedDisplay() {
+      const currentText = typedChars.map(c => c.char).join('');
+      ocrStatusEl.innerText = currentText;
+      checkAnswerMatch(currentText);
+    }
+
+    function checkAnswerMatch(currentText) {
+      if (!isWriteMode || !activeWords.length) return;
+      const recognized = currentText.toLowerCase().replace(/[^a-z]/g, '');
+      const target = activeWords[currentWordIndex].word.toLowerCase().replace(/[^a-z]/g, '');
+      if (recognized && recognized === target) {
+        writeAreaEl.classList.add('correct-flash');
+        setTimeout(() => {
+          if (isWriteMode) goToNextWord();
+        }, 250);
+      }
+    }
+
+    // くしゃくしゃ判定
     function checkScrubbing(pts) {
       if (pts.length < 7) return false;
       const recent = pts.slice(-18);
@@ -483,7 +552,24 @@
       return nearCount >= 2 && pathLen > 35;
     }
 
-    function eraseAt(fromPt, toPt) {
+    // フォント文字上のスクラブで該当1文字を消去
+    function eraseTypedCharAt(pt) {
+      const baselineY = getBaselineY();
+      const hitIndex = typedChars.findIndex(c => {
+        const left = c.x - 8;
+        const right = c.x + (c.width || 24) + 8;
+        const top = baselineY - (c.height || 34) - 10;
+        const bottom = baselineY + 14;
+        return pt.x >= left && pt.x <= right && pt.y >= top && pt.y <= bottom;
+      });
+      if (hitIndex !== -1) {
+        typedChars.splice(hitIndex, 1);
+        renderTypedChars();
+      }
+    }
+
+    // まだフォント化されていない手書き線の部分消去
+    function eraseRawStrokeAt(fromPt, toPt) {
       ctx.save();
       ctx.globalCompositeOperation = 'destination-out';
       ctx.strokeStyle = 'rgba(0,0,0,1)';
@@ -495,22 +581,6 @@
       ctx.lineTo(toPt.x, toPt.y);
       ctx.stroke();
       ctx.restore();
-      hasInk = hasAnyInk();
-      if (!hasInk) ocrStatusEl.innerText = '';
-    }
-
-    function drawSmoothSegment(p0, p1, p2) {
-      const mid1 = { x: (p0.x + p1.x) / 2, y: (p0.y + p1.y) / 2 };
-      const mid2 = { x: (p1.x + p2.x) / 2, y: (p1.y + p2.y) / 2 };
-      ctx.save();
-      ctx.globalCompositeOperation = 'source-over';
-      ctx.strokeStyle = getInkColor();
-      ctx.lineWidth = PEN_WIDTH;
-      ctx.beginPath();
-      ctx.moveTo(mid1.x, mid1.y);
-      ctx.quadraticCurveTo(p1.x, p1.y, mid2.x, mid2.y);
-      ctx.stroke();
-      ctx.restore();
     }
 
     canvas.addEventListener('pointerdown', e => {
@@ -520,17 +590,18 @@
       hasMoved = false;
       isScrubbing = false;
       isWriteLongPress = false;
-      clearTimeout(ocrTimer);
+      clearTimeout(commitTimer);
 
       const isPen = e.pointerType === 'pen';
       const pos = getCanvasPos(e);
       prevPt = pos;
       prevMidPt = pos;
-      strokePoints = [pos];
+      scrubTrack = [pos];
 
       if (isPen) {
         canvas.setPointerCapture(e.pointerId);
         isDrawing = true;
+        activeStroke = [pos];
       }
 
       writePressTimer = setTimeout(() => {
@@ -552,15 +623,21 @@
       }
 
       if (isDrawing && e.pointerType === 'pen' && hasMoved) {
-        strokePoints.push(pos);
-        if (!isScrubbing && checkScrubbing(strokePoints)) {
+        scrubTrack.push(pos);
+        if (!isScrubbing && checkScrubbing(scrubTrack)) {
           isScrubbing = true;
+          // くしゃくしゃ開始時は現在の未確定ストロークを破棄
+          activeStroke = null;
+          currentStrokes = [];
+          const rect = writeAreaEl.getBoundingClientRect();
+          ctx.clearRect(0, 0, rect.width, rect.height);
         }
 
         if (isScrubbing) {
-          eraseAt(prevPt, pos);
+          eraseTypedCharAt(pos);
+          eraseRawStrokeAt(prevPt, pos);
         } else {
-          // 滑らかな二次ベジェ曲線で描画
+          if (activeStroke) activeStroke.push(pos);
           const mid = { x: (prevPt.x + pos.x) / 2, y: (prevPt.y + pos.y) / 2 };
           ctx.save();
           ctx.globalCompositeOperation = 'source-over';
@@ -572,7 +649,6 @@
           ctx.stroke();
           ctx.restore();
           prevMidPt = mid;
-          hasInk = true;
         }
         prevPt = pos;
       }
@@ -581,6 +657,7 @@
     function endDraw(e) {
       if (!isWriteMode) return;
       const wasDrawing = isDrawing;
+      const wasScrubbing = isScrubbing;
       isDrawing = false;
       isScrubbing = false;
       clearTimeout(writePressTimer);
@@ -592,77 +669,163 @@
         return;
       }
       if (!hasMoved) {
-        clearCanvas();
+        clearAllWriteContent();
         return;
       }
-      if (wasDrawing && e.pointerType === 'pen' && hasInk) {
-        clearTimeout(ocrTimer);
-        ocrTimer = setTimeout(runOCRCheck, 600);
+      if (wasDrawing && e.pointerType === 'pen' && !wasScrubbing) {
+        if (activeStroke && activeStroke.length >= 2) {
+          currentStrokes.push(activeStroke);
+        }
+        activeStroke = null;
+        // 少し待って次の画が来なければ、書いた文字をフォント変換する
+        clearTimeout(commitTimer);
+        commitTimer = setTimeout(commitStrokesToFont, 380);
       }
     }
 
     canvas.addEventListener('pointerup', endDraw);
     canvas.addEventListener('pointercancel', endDraw);
 
-    // --- OCR初期化＆正誤判定 ---
+    // --- 画数・ストローク特徴＋OCRによる文字推測・フォント変換 ---
     async function initOCRWorker() {
       if (ocrWorker || typeof Tesseract === 'undefined') return;
       try {
         ocrWorker = await Tesseract.createWorker('eng');
         await ocrWorker.setParameters({
-          tessedit_char_whitelist: 'abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ- \'',
-          tessedit_pageseg_mode: '7'
+          tessedit_char_whitelist: 'abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ',
+          tessedit_pageseg_mode: '10' // 単一文字認識モード
         });
       } catch (err) {
-        ocrStatusEl.innerText = '';
+        // フォールバックのストローク特徴認識のみで動作可能
       }
     }
 
-    async function runOCRCheck() {
-      if (!isWriteMode || !hasInk || isRecognizing || !ocrWorker) return;
-      isRecognizing = true;
+    // ストローク群（1文字分）の画数・縦横比・始終点から候補文字を推測
+    function inferCharFromStrokes(strokes) {
+      const strokeCount = strokes.length;
+      let minX = Infinity, maxX = -Infinity, minY = Infinity, maxY = -Infinity;
+      let totalLen = 0, closedLoops = 0, hStrokes = 0, vStrokes = 0;
 
-      try {
-        // 滑らかな曲線で再描画した高コントラスト画像をOCRに渡す
-        const offCanvas = document.createElement('canvas');
-        offCanvas.width = canvas.width;
-        offCanvas.height = canvas.height;
-        const offCtx = offCanvas.getContext('2d');
-        const dpr = window.devicePixelRatio || 1;
-        offCtx.setTransform(dpr, 0, 0, dpr, 0, 0);
-        offCtx.fillStyle = '#FFFFFF';
-        offCtx.fillRect(0, 0, canvas.width / dpr, canvas.height / dpr);
-
-        offCtx.drawImage(canvas, 0, 0, canvas.width / dpr, canvas.height / dpr);
-        const rawData = offCtx.getImageData(0, 0, offCanvas.width, offCanvas.height);
-        const data = rawData.data;
-        for (let i = 0; i < data.length; i += 4) {
-          // 元の背景色(#f0f0f2 / #1c1c1e)と異なるピクセル（描かれた線）を黒にする
-          if (Math.abs(data[i] - data[0]) > 18 || Math.abs(data[i+1] - data[1]) > 18 || Math.abs(data[i+2] - data[2]) > 18) {
-            data[i] = 0; data[i+1] = 0; data[i+2] = 0;
-          } else {
-            data[i] = 255; data[i+1] = 255; data[i+2] = 255;
-          }
+      strokes.forEach(pts => {
+        if (!pts.length) return;
+        let sMinX = Infinity, sMaxX = -Infinity, sMinY = Infinity, sMaxY = -Infinity, sLen = 0;
+        for (let i = 0; i < pts.length; i++) {
+          const p = pts[i];
+          if (p.x < minX) minX = p.x; if (p.x > maxX) maxX = p.x;
+          if (p.y < minY) minY = p.y; if (p.y > maxY) maxY = p.y;
+          if (p.x < sMinX) sMinX = p.x; if (p.x > sMaxX) sMaxX = p.x;
+          if (p.y < sMinY) sMinY = p.y; if (p.y > sMaxY) sMaxY = p.y;
+          if (i > 0) sLen += Math.hypot(p.x - pts[i - 1].x, p.y - pts[i - 1].y);
         }
-        offCtx.putImageData(rawData, 0, 0);
+        totalLen += sLen;
+        const sw = sMaxX - sMinX, sh = sMaxY - sMinY;
+        const endDist = Math.hypot(pts[pts.length - 1].x - pts[0].x, pts[pts.length - 1].y - pts[0].y);
+        if (sLen > 25 && endDist < Math.max(sw, sh) * 0.42) closedLoops++;
+        if (sw > sh * 1.45) hStrokes++;
+        if (sh > sw * 1.45) vStrokes++;
+      });
 
-        const { data: { text } } = await ocrWorker.recognize(offCanvas);
-        const recognized = text.toLowerCase().replace(/[^a-z]/g, '');
-        const target = activeWords[currentWordIndex].word.toLowerCase().replace(/[^a-z]/g, '');
+      const w = Math.max(1, maxX - minX);
+      const h = Math.max(1, maxY - minY);
+      const ratio = w / h;
+      const baselineY = getBaselineY();
+      const isTall = minY < baselineY - h * 0.55;
 
-        ocrStatusEl.innerText = recognized;
+      // ターゲット単語の文字と照合しやすい候補を返す
+      const targetWord = activeWords[currentWordIndex]?.word.toLowerCase() || '';
+      const candidates = [];
 
-        if (recognized && recognized === target) {
-          writeAreaEl.classList.add('correct-flash');
-          setTimeout(() => {
-            if (isWriteMode) goToNextWord();
-          }, 250);
-        }
-      } catch (e) {
-        ocrStatusEl.innerText = '';
-      } finally {
-        isRecognizing = false;
+      if (strokeCount === 1) {
+        if (closedLoops >= 1) candidates.push('o', 'a', 'e', 'c', 'g', 'q', 'd', 'b', 'p');
+        if (vStrokes >= 1 && ratio < 0.65) candidates.push(isTall ? 'l' : 'i', 'j', 'r', 'n', 'm', 'u');
+        if (ratio >= 0.7 && ratio <= 1.35) candidates.push('s', 'z', 'c', 'e', 'a', 'o');
+      } else if (strokeCount === 2) {
+        if (hStrokes >= 1 || isTall) candidates.push('t', 'f', 'x', 'k', 'y', 'd', 'b', 'p', 'q');
+        candidates.push('a', 'e', 'n', 'r', 'v', 'w');
+      } else if (strokeCount >= 3) {
+        candidates.push('e', 'f', 'h', 'k', 'm', 'w', 'a', 'n', 'g');
       }
+
+      for (const ch of candidates) {
+        if (targetWord.includes(ch)) return ch;
+      }
+      return candidates[0] || '';
+    }
+
+    async function commitStrokesToFont() {
+      if (!isWriteMode || !currentStrokes.length) return;
+      const strokesToCommit = [...currentStrokes];
+      clearStrokeCanvasOnly();
+
+      let minX = Infinity, maxX = -Infinity, minY = Infinity, maxY = -Infinity;
+      strokesToCommit.forEach(pts => {
+        pts.forEach(p => {
+          if (p.x < minX) minX = p.x;
+          if (p.x > maxX) maxX = p.x;
+          if (p.y < minY) minY = p.y;
+          if (p.y > maxY) maxY = p.y;
+        });
+      });
+
+      if (!isFinite(minX)) return;
+      const centerX = (minX + maxX) / 2;
+
+      let recognizedChar = '';
+      if (ocrWorker && !isRecognizing) {
+        isRecognizing = true;
+        try {
+          const pad = 28;
+          const cw = Math.max(40, (maxX - minX) + pad * 2);
+          const ch = Math.max(50, (maxY - minY) + pad * 2);
+          const offCanvas = document.createElement('canvas');
+          offCanvas.width = cw * 2;
+          offCanvas.height = ch * 2;
+          const offCtx = offCanvas.getContext('2d');
+          offCtx.scale(2, 2);
+          offCtx.fillStyle = '#FFFFFF';
+          offCtx.fillRect(0, 0, cw, ch);
+          offCtx.strokeStyle = '#000000';
+          offCtx.lineWidth = 4.5;
+          offCtx.lineCap = 'round';
+          offCtx.lineJoin = 'round';
+
+          strokesToCommit.forEach(pts => {
+            if (pts.length < 2) return;
+            offCtx.beginPath();
+            offCtx.moveTo(pts[0].x - minX + pad, pts[0].y - minY + pad);
+            for (let i = 1; i < pts.length; i++) {
+              offCtx.lineTo(pts[i].x - minX + pad, pts[i].y - minY + pad);
+            }
+            offCtx.stroke();
+          });
+
+          const { data: { text } } = await ocrWorker.recognize(offCanvas);
+          const cleaned = text.toLowerCase().replace(/[^a-z]/g, '');
+          if (cleaned) recognizedChar = cleaned[0];
+        } catch (e) {
+          // ignore
+        } finally {
+          isRecognizing = false;
+        }
+      }
+
+      // OCRが空または不自然な場合、画数・ストローク特徴推測で補完
+      const targetWord = activeWords[currentWordIndex]?.word.toLowerCase() || '';
+      const strokeGuess = inferCharFromStrokes(strokesToCommit);
+      if (!recognizedChar || (!targetWord.includes(recognizedChar) && strokeGuess && targetWord.includes(strokeGuess))) {
+        if (strokeGuess) recognizedChar = strokeGuess;
+      }
+      if (!recognizedChar) recognizedChar = strokeGuess || '?';
+
+      typedChars.push({
+        id: nextCharId++,
+        char: recognizedChar,
+        x: centerX - 12,
+        y: getBaselineY(),
+        strokes: strokesToCommit
+      });
+
+      renderTypedChars();
     }
 
     window.addEventListener('DOMContentLoaded', loadDataWithJSONP);
