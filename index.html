@@ -12,19 +12,25 @@
   <style>
     :root {
       --bg-color: #f5f5f7; --color-gray: #e4e4e8; --color-light-gray: #f0f0f2;
-      --text-color: #000; --meaning-color: #ff6b00; --badge-text: #000; --press-red: #ffcccc;
-      --line-color: #888; --baseline-red: #ff3b30; --correct-green: #d4f8e8;
+      --text-color: #000; --meaning-color: #ff6b00; --badge-text: #000;
+      --press-red: #ffcccc; --press-green: #c8f2d4;
+      --write-bg: #e3f7e8; --write-bg-correct: #9be8b2;
+      --line-color: #6c8a74; --baseline-red: #ff3b30;
     }
     body.dark-mode {
       --bg-color: #121212; --color-gray: #2a2a2c; --color-light-gray: #1c1c1e;
-      --text-color: #fff; --meaning-color: #ff8533; --badge-text: #fff; --press-red: #4a2424;
-      --line-color: #666; --baseline-red: #ff453a; --correct-green: #1e4632;
+      --text-color: #fff; --meaning-color: #ff8533; --badge-text: #fff;
+      --press-red: #4a2424; --press-green: #1f4d2e;
+      --write-bg: #173622; --write-bg-correct: #26633b;
+      --line-color: #6f9c7d; --baseline-red: #ff453a;
     }
     @media (prefers-color-scheme: dark) {
       body:not(.light-mode) {
         --bg-color: #121212; --color-gray: #2a2a2c; --color-light-gray: #1c1c1e;
-        --text-color: #fff; --meaning-color: #ff8533; --badge-text: #fff; --press-red: #4a2424;
-        --line-color: #666; --baseline-red: #ff453a; --correct-green: #1e4632;
+        --text-color: #fff; --meaning-color: #ff8533; --badge-text: #fff;
+        --press-red: #4a2424; --press-green: #1f4d2e;
+        --write-bg: #173622; --write-bg-correct: #26633b;
+        --line-color: #6f9c7d; --baseline-red: #ff453a;
       }
     }
     * { box-sizing: border-box; margin: 0; padding: 0; }
@@ -45,15 +51,20 @@
     .title-card.important { border-color: #ff3b30; }
     .title-card.press-gray { background-color: var(--color-gray) !important; }
 
+    .version-tag {
+      position: absolute; top: 8px; right: 12px;
+      font-size: 0.7rem; line-height: 1; opacity: 0.55; pointer-events: none;
+    }
+
     /* 書きモード用コンテナ・4本罫線・キャンバス */
     .write-area {
-      width: 100%; height: 100%; background-color: var(--color-light-gray); border-radius: 16px;
+      width: 100%; height: 100%; background-color: var(--write-bg); border-radius: 16px;
       position: relative; overflow: hidden; border: 2px solid transparent;
       touch-action: none; display: none; transition: background-color 0.2s;
     }
     .write-area.important { border-color: #ff3b30; }
     .write-area.press-gray { background-color: var(--color-gray) !important; }
-    .write-area.correct-flash { background-color: var(--correct-green) !important; border-color: #34c759 !important; }
+    .write-area.correct-flash { background-color: var(--write-bg-correct) !important; border-color: #34c759 !important; }
 
     .guidelines {
       position: absolute; inset: 0; pointer-events: none;
@@ -66,7 +77,7 @@
 
     .ocr-status {
       position: absolute; top: 8px; right: 12px; font-size: 0.75rem; color: var(--line-color);
-      pointer-events: none; opacity: 0.8;
+      pointer-events: none; opacity: 0.85;
     }
 
     .content-area { flex: 2; padding: 0 16px 16px; overflow-y: auto; display: flex; flex-direction: column; gap: 12px; position: relative; }
@@ -83,6 +94,7 @@
     .item-card.menu-card { cursor: pointer; }
     .item-card.press-gray { background-color: var(--color-gray) !important; }
     .item-card.press-red { background-color: var(--press-red) !important; }
+    .item-card.press-green { background-color: var(--press-green) !important; }
     
     .icon-badge, .count-badge, .important-count-badge {
       display: inline-flex; justify-content: center; align-items: center; height: 36px;
@@ -105,7 +117,10 @@
 <body oncontextmenu="return false;">
 
   <div class="header-area">
-    <div id="mainDisplay" class="title-card"></div>
+    <div id="mainDisplay" class="title-card">
+      <span id="notebookTitleText"></span>
+      <span id="versionTag" class="version-tag">v1.0.0</span>
+    </div>
     <div id="writeArea" class="write-area">
       <div class="guidelines">
         <div class="guide-line"></div>
@@ -133,14 +148,13 @@
     let headerPressTimer = null, isHeaderLongPress = false;
     let importantMap = JSON.parse(localStorage.getItem('importantWordsMap') || '{}');
 
-    // ダブルタップ判定用
-    let lastMenuTapTime = 0, lastMenuTapIdx = -1, singleTapTimer = null;
-
     // キャンバス・OCR用
     const writeAreaEl = document.getElementById('writeArea');
     const canvas = document.getElementById('drawCanvas');
     const ctx = canvas.getContext('2d');
     const ocrStatusEl = document.getElementById('ocrStatus');
+    const notebookTitleTextEl = document.getElementById('notebookTitleText');
+    const versionTagEl = document.getElementById('versionTag');
     let isDrawing = false, hasMoved = false, lastX = 0, lastY = 0;
     let writePressTimer = null, isWriteLongPress = false;
     let ocrTimer = null, isRecognizing = false, hasInk = false, ocrWorker = null;
@@ -217,8 +231,9 @@
       mainDisplay.style.display = 'flex';
       writeAreaEl.style.display = 'none';
       mainDisplay.classList.remove('important', 'press-gray');
+      versionTagEl.style.display = 'block';
       if (!notebooks.length) return;
-      mainDisplay.innerText = notebooks[currentNotebookIndex].title;
+      notebookTitleTextEl.innerText = notebooks[currentNotebookIndex].title;
 
       notebooks[currentNotebookIndex].sections.forEach((sec, idx) => {
         const impCount = sec.words.filter(w => importantMap[w.word]).length;
@@ -226,41 +241,33 @@
         card.className = 'item-card menu-card';
         card.innerHTML = `<span class="section-text">${sec.title}</span><span class="count-badge">${sec.words.length}</span><span class="important-count-badge">${impCount}</span>`;
 
-        let timer1, timer2, pressMode = 'normal', isLongPress = false;
+        let timer1, timer2, timer3, pressMode = 'normal';
         const clearTimers = () => {
-          clearTimeout(timer1); clearTimeout(timer2);
-          card.classList.remove('press-gray', 'press-red');
+          clearTimeout(timer1); clearTimeout(timer2); clearTimeout(timer3);
+          card.classList.remove('press-gray', 'press-red', 'press-green');
         };
 
         card.addEventListener('pointerdown', () => {
           pressMode = 'normal';
-          isLongPress = false;
-          timer1 = setTimeout(() => { pressMode = 'shuffle'; isLongPress = true; card.classList.add('press-gray'); }, 1000);
-          timer2 = setTimeout(() => { pressMode = 'important'; isLongPress = true; card.classList.remove('press-gray'); card.classList.add('press-red'); }, 2000);
+          timer1 = setTimeout(() => {
+            pressMode = 'shuffle';
+            card.classList.add('press-gray');
+          }, 1000);
+          timer2 = setTimeout(() => {
+            pressMode = 'important';
+            card.classList.remove('press-gray');
+            card.classList.add('press-red');
+          }, 2000);
+          timer3 = setTimeout(() => {
+            pressMode = 'write';
+            card.classList.remove('press-red');
+            card.classList.add('press-green');
+          }, 3000);
         });
 
         card.addEventListener('pointerup', () => {
           clearTimers();
-          if (isLongPress) {
-            clearTimeout(singleTapTimer);
-            lastMenuTapTime = 0;
-            startSection(idx, pressMode);
-            return;
-          }
-          const now = Date.now();
-          if (lastMenuTapIdx === idx && now - lastMenuTapTime < 350) {
-            // ダブルクリック（ダブルタップ）→ 書きモード起動
-            clearTimeout(singleTapTimer);
-            lastMenuTapTime = 0;
-            startSection(idx, 'write');
-          } else {
-            lastMenuTapTime = now;
-            lastMenuTapIdx = idx;
-            clearTimeout(singleTapTimer);
-            singleTapTimer = setTimeout(() => {
-              startSection(idx, 'normal');
-            }, 350);
-          }
+          startSection(idx, pressMode);
         });
         ['pointerleave', 'pointercancel'].forEach(ev => card.addEventListener(ev, clearTimers));
 
@@ -301,7 +308,8 @@
       if (!activeWords.length) return;
       const wordData = activeWords[currentWordIndex];
       const mainDisplay = document.getElementById('mainDisplay');
-      mainDisplay.innerText = wordData.word;
+      versionTagEl.style.display = 'none';
+      notebookTitleTextEl.innerText = wordData.word;
       mainDisplay.classList.remove('press-gray');
       mainDisplay.classList.toggle('important', !!importantMap[wordData.word]);
       writeAreaEl.classList.toggle('important', !!importantMap[wordData.word]);
@@ -450,7 +458,6 @@
       lastX = pos.x; lastY = pos.y;
       clearTimeout(ocrTimer);
 
-      // 動かさずに1秒長押しでメニューへ戻る
       writePressTimer = setTimeout(() => {
         if (!hasMoved) {
           isWriteLongPress = true;
@@ -491,7 +498,6 @@
         return;
       }
       if (!hasMoved) {
-        // 線を引かずに短くタップ → 全消し
         clearCanvas();
         return;
       }
@@ -512,7 +518,7 @@
         ocrWorker = await Tesseract.createWorker('eng');
         await ocrWorker.setParameters({
           tessedit_char_whitelist: 'abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ- \'',
-          tessedit_pageseg_mode: '7' // 1行のテキストとして認識
+          tessedit_pageseg_mode: '7'
         });
         ocrStatusEl.innerText = '';
       } catch (err) {
@@ -526,7 +532,6 @@
       ocrStatusEl.innerText = '判定中...';
 
       try {
-        // OCR精度向上のため、白背景＋黒文字のオフスクリーンキャンバスを作成
         const offCanvas = document.createElement('canvas');
         offCanvas.width = canvas.width;
         offCanvas.height = canvas.height;
@@ -534,12 +539,10 @@
         offCtx.fillStyle = '#FFFFFF';
         offCtx.fillRect(0, 0, offCanvas.width, offCanvas.height);
 
-        // 描かれた線をコピーし、ダークモード時の白線も黒線に変換する
         offCtx.drawImage(canvas, 0, 0);
         const imgData = offCtx.getImageData(0, 0, offCanvas.width, offCanvas.height);
         const data = imgData.data;
         for (let i = 0; i < data.length; i += 4) {
-          // 少しでも白以外のピクセルがあれば真っ黒に強調
           if (data[i] < 245 || data[i+1] < 245 || data[i+2] < 245) {
             data[i] = 0; data[i+1] = 0; data[i+2] = 0;
           }
