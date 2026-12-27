@@ -136,7 +136,7 @@
   <div class="header-area">
     <div id="mainDisplay" class="title-card">
       <span id="notebookTitleText"></span>
-      <span id="versionTag" class="version-tag">v1.0.4</span>
+      <span id="versionTag" class="version-tag">v1.0.5</span>
     </div>
     <div id="writeArea" class="write-area">
       <!-- 4本罫線（y: 32, 44, 56[赤実線], 68） -->
@@ -177,14 +177,13 @@
     const versionTagEl = document.getElementById('versionTag');
 
     const PEN_WIDTH = 2.2;
-    const SCRUB_RADIUS = 16;
 
     // 確定したフォント文字の配列: { id, char, x, y, width, height, strokes }
     let typedChars = [];
     let nextCharId = 1;
 
     // 現在描画中のストローク群（1文字分としてまとめる単位）
-    let currentStrokes = []; // 各ストロークは [{x, y}, ...]
+    let currentStrokes = [];
     let activeStroke = null;
     let isDrawing = false, hasMoved = false, isScrubbing = false;
     let prevPt = null, prevMidPt = null;
@@ -453,7 +452,7 @@
       visibleMeaningCount < activeWords[currentWordIndex].validMeanings.length ? (visibleMeaningCount++, renderMeanings()) : goToNextWord();
     }
 
-    // --- 書きモード キャンバス＆フォント変換＆スクラブ消しゴム ---
+    // --- 書きモード キャンバス＆フォント変換＆スクラブ消しゴム（フォント化後のみ） ---
     function resizeCanvas() {
       const rect = writeAreaEl.getBoundingClientRect();
       const dpr = window.devicePixelRatio || 1;
@@ -490,12 +489,10 @@
 
     const getInkColor = () => getComputedStyle(document.body).getPropertyValue('--text-color').trim() || '#000';
 
-    // 4本罫線の赤ベースラインY座標（SVGの y="56" に相当）
     function getBaselineY() {
       return writeAreaEl.getBoundingClientRect().height * 0.56;
     }
 
-    // 確定済みフォント文字の描画（x座標順に並べる）
     function renderTypedChars() {
       typedChars.sort((a, b) => a.x - b.x);
       typedLayerEl.innerHTML = '';
@@ -536,11 +533,26 @@
       }
     }
 
-    // くしゃくしゃ判定
-    function checkScrubbing(pts) {
+    // 指定座標が確定済みフォント文字の上にあるか判定
+    function findTypedCharIndexAt(pt) {
+      if (!typedChars.length) return -1;
+      const baselineY = getBaselineY();
+      return typedChars.findIndex(c => {
+        const left = c.x - 10;
+        const right = c.x + (c.width || 24) + 10;
+        const top = baselineY - (c.height || 34) - 12;
+        const bottom = baselineY + 16;
+        return pt.x >= left && pt.x <= right && pt.y >= top && pt.y <= bottom;
+      });
+    }
+
+    // くしゃくしゃ判定（フォント文字上で往復・交差している場合のみ）
+    function checkScrubbingOnTypedChar(pts) {
       if (pts.length < 7) return false;
       const recent = pts.slice(-18);
       const last = recent[recent.length - 1];
+      if (findTypedCharIndexAt(last) === -1) return false;
+
       let nearCount = 0;
       let pathLen = 0;
       for (let i = recent.length - 2; i >= 0; i--) {
@@ -550,37 +562,6 @@
         }
       }
       return nearCount >= 2 && pathLen > 35;
-    }
-
-    // フォント文字上のスクラブで該当1文字を消去
-    function eraseTypedCharAt(pt) {
-      const baselineY = getBaselineY();
-      const hitIndex = typedChars.findIndex(c => {
-        const left = c.x - 8;
-        const right = c.x + (c.width || 24) + 8;
-        const top = baselineY - (c.height || 34) - 10;
-        const bottom = baselineY + 14;
-        return pt.x >= left && pt.x <= right && pt.y >= top && pt.y <= bottom;
-      });
-      if (hitIndex !== -1) {
-        typedChars.splice(hitIndex, 1);
-        renderTypedChars();
-      }
-    }
-
-    // まだフォント化されていない手書き線の部分消去
-    function eraseRawStrokeAt(fromPt, toPt) {
-      ctx.save();
-      ctx.globalCompositeOperation = 'destination-out';
-      ctx.strokeStyle = 'rgba(0,0,0,1)';
-      ctx.lineWidth = SCRUB_RADIUS * 2;
-      ctx.lineCap = 'round';
-      ctx.lineJoin = 'round';
-      ctx.beginPath();
-      ctx.moveTo(fromPt.x, fromPt.y);
-      ctx.lineTo(toPt.x, toPt.y);
-      ctx.stroke();
-      ctx.restore();
     }
 
     canvas.addEventListener('pointerdown', e => {
@@ -624,9 +605,9 @@
 
       if (isDrawing && e.pointerType === 'pen' && hasMoved) {
         scrubTrack.push(pos);
-        if (!isScrubbing && checkScrubbing(scrubTrack)) {
+        if (!isScrubbing && checkScrubbingOnTypedChar(scrubTrack)) {
           isScrubbing = true;
-          // くしゃくしゃ開始時は現在の未確定ストロークを破棄
+          // まだフォント化されていない未確定ストロークは描画しない
           activeStroke = null;
           currentStrokes = [];
           const rect = writeAreaEl.getBoundingClientRect();
@@ -634,8 +615,11 @@
         }
 
         if (isScrubbing) {
-          eraseTypedCharAt(pos);
-          eraseRawStrokeAt(prevPt, pos);
+          const hitIndex = findTypedCharIndexAt(pos);
+          if (hitIndex !== -1) {
+            typedChars.splice(hitIndex, 1);
+            renderTypedChars();
+          }
         } else {
           if (activeStroke) activeStroke.push(pos);
           const mid = { x: (prevPt.x + pos.x) / 2, y: (prevPt.y + pos.y) / 2 };
@@ -677,7 +661,6 @@
           currentStrokes.push(activeStroke);
         }
         activeStroke = null;
-        // 少し待って次の画が来なければ、書いた文字をフォント変換する
         clearTimeout(commitTimer);
         commitTimer = setTimeout(commitStrokesToFont, 380);
       }
@@ -693,14 +676,13 @@
         ocrWorker = await Tesseract.createWorker('eng');
         await ocrWorker.setParameters({
           tessedit_char_whitelist: 'abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ',
-          tessedit_pageseg_mode: '10' // 単一文字認識モード
+          tessedit_pageseg_mode: '10'
         });
       } catch (err) {
         // フォールバックのストローク特徴認識のみで動作可能
       }
     }
 
-    // ストローク群（1文字分）の画数・縦横比・始終点から候補文字を推測
     function inferCharFromStrokes(strokes) {
       const strokeCount = strokes.length;
       let minX = Infinity, maxX = -Infinity, minY = Infinity, maxY = -Infinity;
@@ -731,7 +713,6 @@
       const baselineY = getBaselineY();
       const isTall = minY < baselineY - h * 0.55;
 
-      // ターゲット単語の文字と照合しやすい候補を返す
       const targetWord = activeWords[currentWordIndex]?.word.toLowerCase() || '';
       const candidates = [];
 
@@ -809,7 +790,6 @@
         }
       }
 
-      // OCRが空または不自然な場合、画数・ストローク特徴推測で補完
       const targetWord = activeWords[currentWordIndex]?.word.toLowerCase() || '';
       const strokeGuess = inferCharFromStrokes(strokesToCommit);
       if (!recognizedChar || (!targetWord.includes(recognizedChar) && strokeGuess && targetWord.includes(strokeGuess))) {
