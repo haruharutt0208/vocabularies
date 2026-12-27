@@ -120,7 +120,7 @@
   <div class="header-area">
     <div id="mainDisplay" class="title-card">
       <span id="notebookTitleText"></span>
-      <span id="versionTag" class="version-tag">v1.0.7</span>
+      <span id="versionTag" class="version-tag">v1.0.8</span>
     </div>
     <div id="writeArea" class="write-area">
       <!-- 4本罫線（y: 32, 44, 56[赤実線], 68） -->
@@ -145,7 +145,7 @@
     const SHEET_TARGETS = ['vocabularies1', 'vocabularies2']; 
     const ALL_POS = ['自', '他', '名', '形', '副', '前', '接'];
 
-    // バックエンドプロキシ経由でGeminiに手書き画像を送信するエンドポイント（未設定時はローカル判定にフォールバック）
+    // Geminiに手書き画像を送信するバックエンドプロキシURL
     const GEMINI_PROXY_ENDPOINT = '';
 
     let notebooks = [], currentNotebookIndex = 0, currentSectionIndex = 0, currentWordIndex = 0;
@@ -162,17 +162,22 @@
     const versionTagEl = document.getElementById('versionTag');
 
     const PEN_WIDTH = 2.2;
-    const STROKE_HIT_THRESHOLD = 14;
 
     // 確定した一画ごとのストローク配列: Array<{ points: Array<{x, y}> }>
     let strokes = [];
     let activeStroke = null;
     let activePointerId = null;
-    let isDrawing = false, hasMoved = false, isScrubbing = false;
+    let isDrawing = false, hasMoved = false;
     let prevPt = null, prevMidPt = null;
-    let scrubTrack = [];
     let writePressTimer = null, isWriteLongPress = false;
     let recognizeTimer = null, isRecognizing = false;
+
+    // 二本指ジェスチャー管理用
+    const activeTouchPointers = new Map(); // pointerId -> { startX, startY, moved }
+    let twoFingerGestureActive = false;
+    let twoFingerMoved = false;
+    let twoFingerSingleTapTimer = null;
+    let lastTwoFingerTapTime = 0;
 
     function loadDataWithJSONP() {
       const docId = SPREADSHEET_URL.match(/\/d\/([^\/]+)/)?.[1];
@@ -238,6 +243,7 @@
       isStudyMode = false;
       isWriteMode = false;
       clearTimeout(recognizeTimer);
+      clearTimeout(twoFingerSingleTapTimer);
       const container = document.getElementById('listContent');
       container.innerHTML = '';
       document.getElementById('meaningTapLeft').style.display = document.getElementById('meaningTapRight').style.display = 'none';
@@ -434,7 +440,7 @@
       visibleMeaningCount < activeWords[currentWordIndex].validMeanings.length ? (visibleMeaningCount++, renderMeanings()) : goToNextWord();
     }
 
-    // --- 書きモード キャンバス描画＆ストローク消しゴム＆全体Gemini送信 ---
+    // --- 書きモード キャンバス描画＆二本指消去＆Gemini正誤判定 ---
     function resizeCanvas() {
       const rect = writeAreaEl.getBoundingClientRect();
       const dpr = window.devicePixelRatio || 1;
@@ -490,11 +496,22 @@
       activeStroke = null;
       activePointerId = null;
       isDrawing = false;
-      isScrubbing = false;
-      scrubTrack = [];
       clearTimeout(recognizeTimer);
       ocrStatusEl.innerText = '';
       redrawAllStrokes();
+    }
+
+    // 二本指シングルクリック：一画消し
+    function undoLastStroke() {
+      if (!strokes.length) return;
+      strokes.pop();
+      redrawAllStrokes();
+      if (!strokes.length) {
+        ocrStatusEl.innerText = '';
+        clearTimeout(recognizeTimer);
+      } else {
+        scheduleRecognition();
+      }
     }
 
     const getCanvasPos = (e) => {
@@ -503,51 +520,6 @@
     };
 
     const getInkColor = () => getComputedStyle(document.body).getPropertyValue('--text-color').trim() || '#000';
-
-    // 点と線分の距離
-    function distToSegment(p, v, w) {
-      const l2 = (w.x - v.x) ** 2 + (w.y - v.y) ** 2;
-      if (l2 === 0) return Math.hypot(p.x - v.x, p.y - v.y);
-      let t = ((p.x - v.x) * (w.x - v.x) + (p.y - v.y) * (w.y - v.y)) / l2;
-      t = Math.max(0, Math.min(1, t));
-      return Math.hypot(p.x - (v.x + t * (w.x - v.x)), p.y - (v.y + t * (w.y - v.y)));
-    }
-
-    // 指定座標に最も近いストローク（一画）のインデックスを返す
-    function findStrokeIndexAt(pt) {
-      let bestIdx = -1;
-      let bestDist = STROKE_HIT_THRESHOLD;
-      strokes.forEach((s, idx) => {
-        const pts = s.points;
-        if (!pts || !pts.length) return;
-        if (pts.length === 1) {
-          const d = Math.hypot(pt.x - pts[0].x, pt.y - pts[0].y);
-          if (d < bestDist) { bestDist = d; bestIdx = idx; }
-          return;
-        }
-        for (let i = 0; i < pts.length - 1; i++) {
-          const d = distToSegment(pt, pts[i], pts[i + 1]);
-          if (d < bestDist) { bestDist = d; bestIdx = idx; }
-        }
-      });
-      return bestIdx;
-    }
-
-    // くしゃくしゃ判定
-    function checkScrubbing(pts) {
-      if (pts.length < 7) return false;
-      const recent = pts.slice(-18);
-      const last = recent[recent.length - 1];
-      let nearCount = 0;
-      let pathLen = 0;
-      for (let i = recent.length - 2; i >= 0; i--) {
-        pathLen += Math.hypot(recent[i + 1].x - recent[i].x, recent[i + 1].y - recent[i].y);
-        if (Math.hypot(recent[i].x - last.x, recent[i].y - last.y) < 18 && recent.length - 1 - i >= 3) {
-          nearCount++;
-        }
-      }
-      return nearCount >= 2 && pathLen > 35;
-    }
 
     function scheduleRecognition() {
       clearTimeout(recognizeTimer);
@@ -558,11 +530,52 @@
       recognizeTimer = setTimeout(recognizeWholeHandwriting, 650);
     }
 
+    function handleTwoFingerTap() {
+      const now = Date.now();
+      clearTimeout(twoFingerSingleTapTimer);
+
+      if (now - lastTwoFingerTapTime < 320) {
+        // 二本指ダブルクリック：全消し
+        lastTwoFingerTapTime = 0;
+        clearAllWriteContent();
+      } else {
+        // 二本指シングルクリック：一画消し
+        lastTwoFingerTapTime = now;
+        twoFingerSingleTapTimer = setTimeout(() => {
+          lastTwoFingerTapTime = 0;
+          undoLastStroke();
+        }, 320);
+      }
+    }
+
     canvas.addEventListener('pointerdown', e => {
       if (!isWriteMode) return;
       e.preventDefault();
 
-      // 別のポインタが残っていた場合はリセット
+      const pos = getCanvasPos(e);
+
+      // タッチ（指）の追跡：二本指ジェスチャー用
+      if (e.pointerType === 'touch') {
+        activeTouchPointers.set(e.pointerId, { startX: pos.x, startY: pos.y, moved: false });
+        if (activeTouchPointers.size >= 2) {
+          twoFingerGestureActive = true;
+          twoFingerMoved = false;
+          // ペン描画中だった場合は中断して元に戻す
+          if (isDrawing) {
+            isDrawing = false;
+            activePointerId = null;
+            activeStroke = null;
+            redrawAllStrokes();
+          }
+          clearTimeout(writePressTimer);
+          isWriteLongPress = false;
+          writeAreaEl.classList.remove('press-gray');
+          return;
+        }
+      }
+
+      if (twoFingerGestureActive) return;
+
       if (isDrawing && activePointerId !== null && e.pointerId !== activePointerId) {
         isDrawing = false;
         activePointerId = null;
@@ -570,14 +583,10 @@
       }
 
       hasMoved = false;
-      isScrubbing = false;
       isWriteLongPress = false;
       clearTimeout(recognizeTimer);
-
-      const pos = getCanvasPos(e);
       prevPt = pos;
       prevMidPt = pos;
-      scrubTrack = [pos];
 
       if (e.pointerType === 'pen') {
         activePointerId = e.pointerId;
@@ -587,7 +596,7 @@
       }
 
       writePressTimer = setTimeout(() => {
-        if (!hasMoved) {
+        if (!hasMoved && !twoFingerGestureActive) {
           isWriteLongPress = true;
           writeAreaEl.classList.add('press-gray');
         }
@@ -596,59 +605,69 @@
 
     canvas.addEventListener('pointermove', e => {
       if (!isWriteMode) return;
+      const pos = getCanvasPos(e);
+
+      if (e.pointerType === 'touch' && activeTouchPointers.has(e.pointerId)) {
+        e.preventDefault();
+        const tp = activeTouchPointers.get(e.pointerId);
+        if (Math.hypot(pos.x - tp.startX, pos.y - tp.startY) > 12) {
+          tp.moved = true;
+          twoFingerMoved = true;
+        }
+        return;
+      }
+
+      if (twoFingerGestureActive) return;
       if (e.pointerType !== 'pen') return;
       if (!isDrawing || e.pointerId !== activePointerId) return;
       e.preventDefault();
 
-      const pos = getCanvasPos(e);
       const dist = Math.hypot(pos.x - prevPt.x, pos.y - prevPt.y);
       if (dist > 1.5) {
         hasMoved = true;
         clearTimeout(writePressTimer);
       }
 
-      if (hasMoved) {
-        scrubTrack.push(pos);
-        if (!isScrubbing && strokes.length > 0 && checkScrubbing(scrubTrack)) {
-          isScrubbing = true;
-          activeStroke = null;
-          redrawAllStrokes();
-        }
-
-        if (isScrubbing) {
-          const hitIdx = findStrokeIndexAt(pos);
-          if (hitIdx !== -1) {
-            strokes.splice(hitIdx, 1);
-            redrawAllStrokes();
-            scheduleRecognition();
-          }
-        } else if (activeStroke) {
-          activeStroke.push(pos);
-          const mid = { x: (prevPt.x + pos.x) / 2, y: (prevPt.y + pos.y) / 2 };
-          ctx.save();
-          ctx.strokeStyle = getInkColor();
-          ctx.lineWidth = PEN_WIDTH;
-          ctx.lineCap = 'round';
-          ctx.lineJoin = 'round';
-          ctx.beginPath();
-          ctx.moveTo(prevMidPt.x, prevMidPt.y);
-          ctx.quadraticCurveTo(prevPt.x, prevPt.y, mid.x, mid.y);
-          ctx.stroke();
-          ctx.restore();
-          prevMidPt = mid;
-        }
+      if (hasMoved && activeStroke) {
+        activeStroke.push(pos);
+        const mid = { x: (prevPt.x + pos.x) / 2, y: (prevPt.y + pos.y) / 2 };
+        ctx.save();
+        ctx.strokeStyle = getInkColor();
+        ctx.lineWidth = PEN_WIDTH;
+        ctx.lineCap = 'round';
+        ctx.lineJoin = 'round';
+        ctx.beginPath();
+        ctx.moveTo(prevMidPt.x, prevMidPt.y);
+        ctx.quadraticCurveTo(prevPt.x, prevPt.y, mid.x, mid.y);
+        ctx.stroke();
+        ctx.restore();
+        prevMidPt = mid;
         prevPt = pos;
       }
     });
 
     function endDraw(e) {
       if (!isWriteMode) return;
+
+      if (e.pointerType === 'touch') {
+        const hadTouch = activeTouchPointers.has(e.pointerId);
+        activeTouchPointers.delete(e.pointerId);
+        if (twoFingerGestureActive && activeTouchPointers.size === 0) {
+          const shouldHandleTap = hadTouch && !twoFingerMoved;
+          twoFingerGestureActive = false;
+          twoFingerMoved = false;
+          if (shouldHandleTap) {
+            handleTwoFingerTap();
+          }
+          return;
+        }
+        if (activeTouchPointers.size > 0) return;
+      }
+
       if (activePointerId !== null && e.pointerId !== activePointerId) return;
 
       const wasDrawing = isDrawing;
-      const wasScrubbing = isScrubbing;
       isDrawing = false;
-      isScrubbing = false;
       activePointerId = null;
       clearTimeout(writePressTimer);
       writeAreaEl.classList.remove('press-gray');
@@ -658,11 +677,11 @@
         showMenu();
         return;
       }
-      if (!hasMoved) {
+      if (!hasMoved && e.pointerType !== 'touch') {
         clearAllWriteContent();
         return;
       }
-      if (wasDrawing && !wasScrubbing && activeStroke && activeStroke.length >= 2) {
+      if (wasDrawing && activeStroke && activeStroke.length >= 2) {
         strokes.push({ points: activeStroke });
         activeStroke = null;
         redrawAllStrokes();
@@ -738,10 +757,10 @@
           imageBase64: base64Image,
           mimeType: 'image/png',
           targetWord,
-          prompt: `Read the handwritten English word in this image. Return ONLY the recognized English word (lowercase letters a-z only) with no extra text.`
+          prompt: 'Read the handwritten English word in this image. Return ONLY the recognized English word (lowercase letters a-z only) with no extra text.'
         })
       });
-      if (!res.ok) throw new Error('Proxy error');
+      if (!res.ok) throw new Error('Gemini proxy error');
       const data = await res.json();
       const raw = data?.text || data?.word || '';
       return String(raw).toLowerCase().replace(/[^a-z]/g, '');
@@ -752,13 +771,9 @@
       isRecognizing = true;
       try {
         const base64Image = wholeStrokesToBase64Png();
-        if (!base64Image) return;
+        if (!base64Image || !GEMINI_PROXY_ENDPOINT) return;
 
-        let recognized = '';
-        if (GEMINI_PROXY_ENDPOINT) {
-          recognized = await sendWholeImageToGemini(base64Image);
-        }
-
+        const recognized = await sendWholeImageToGemini(base64Image);
         if (recognized) {
           ocrStatusEl.innerText = recognized;
           const target = activeWords[currentWordIndex].word.toLowerCase().replace(/[^a-z]/g, '');
