@@ -14,23 +14,23 @@
       --bg-color: #f5f5f7; --color-gray: #e4e4e8; --color-light-gray: #f0f0f2;
       --text-color: #000; --meaning-color: #ff6b00; --badge-text: #000;
       --press-red: #ffcccc; --press-green: #c8f2d4;
-      --write-bg: #e3f7e8; --write-bg-correct: #9be8b2;
-      --line-color: #6c8a74; --baseline-red: #ff3b30;
+      --write-bg: var(--color-light-gray); --write-bg-correct: #9be8b2;
+      --line-color: #888; --baseline-red: #ff3b30;
     }
     body.dark-mode {
       --bg-color: #121212; --color-gray: #2a2a2c; --color-light-gray: #1c1c1e;
       --text-color: #fff; --meaning-color: #ff8533; --badge-text: #fff;
       --press-red: #4a2424; --press-green: #1f4d2e;
-      --write-bg: #173622; --write-bg-correct: #26633b;
-      --line-color: #6f9c7d; --baseline-red: #ff453a;
+      --write-bg: var(--color-light-gray); --write-bg-correct: #26633b;
+      --line-color: #666; --baseline-red: #ff453a;
     }
     @media (prefers-color-scheme: dark) {
       body:not(.light-mode) {
         --bg-color: #121212; --color-gray: #2a2a2c; --color-light-gray: #1c1c1e;
         --text-color: #fff; --meaning-color: #ff8533; --badge-text: #fff;
         --press-red: #4a2424; --press-green: #1f4d2e;
-        --write-bg: #173622; --write-bg-correct: #26633b;
-        --line-color: #6f9c7d; --baseline-red: #ff453a;
+        --write-bg: var(--color-light-gray); --write-bg-correct: #26633b;
+        --line-color: #666; --baseline-red: #ff453a;
       }
     }
     * { box-sizing: border-box; margin: 0; padding: 0; }
@@ -66,17 +66,20 @@
     .write-area.press-gray { background-color: var(--color-gray) !important; }
     .write-area.correct-flash { background-color: var(--write-bg-correct) !important; border-color: #34c759 !important; }
 
-    .guidelines {
-      position: absolute; inset: 0; pointer-events: none;
-      display: flex; flex-direction: column; justify-content: space-evenly; padding: 18px 20px;
+    .guidelines-svg {
+      position: absolute; inset: 0; width: 100%; height: 100%; pointer-events: none;
     }
-    .guide-line { width: 100%; height: 0; border-top: 2px dashed var(--line-color); opacity: 0.6; }
-    .guide-line.baseline { border-top: 2px solid var(--baseline-red); opacity: 0.9; }
+    .dash-line {
+      stroke: var(--line-color); stroke-width: 1.5; stroke-dasharray: 2 2; opacity: 0.7;
+    }
+    .base-line {
+      stroke: var(--baseline-red); stroke-width: 1.5; opacity: 0.9;
+    }
 
     #drawCanvas { position: absolute; inset: 0; width: 100%; height: 100%; touch-action: none; cursor: crosshair; }
 
     .ocr-status {
-      position: absolute; top: 8px; right: 12px; font-size: 0.75rem; color: var(--line-color);
+      position: absolute; top: 8px; right: 12px; font-size: 0.85rem; color: var(--line-color);
       pointer-events: none; opacity: 0.85;
     }
 
@@ -122,12 +125,13 @@
       <span id="versionTag" class="version-tag">v1.0.0</span>
     </div>
     <div id="writeArea" class="write-area">
-      <div class="guidelines">
-        <div class="guide-line"></div>
-        <div class="guide-line"></div>
-        <div class="guide-line baseline"></div>
-        <div class="guide-line"></div>
-      </div>
+      <!-- 4本罫線（間隔狭め・細かい点線、下から2本目が赤実線） -->
+      <svg class="guidelines-svg" viewBox="0 0 100 100" preserveAspectRatio="none">
+        <line x1="5" y1="32" x2="95" y2="32" class="dash-line" vector-effect="non-scaling-stroke" />
+        <line x1="5" y1="44" x2="95" y2="44" class="dash-line" vector-effect="non-scaling-stroke" />
+        <line x1="5" y1="56" x2="95" y2="56" class="base-line" vector-effect="non-scaling-stroke" />
+        <line x1="5" y1="68" x2="95" y2="68" class="dash-line" vector-effect="non-scaling-stroke" />
+      </svg>
       <canvas id="drawCanvas"></canvas>
       <div id="ocrStatus" class="ocr-status"></div>
     </div>
@@ -420,7 +424,7 @@
       visibleMeaningCount < activeWords[currentWordIndex].validMeanings.length ? (visibleMeaningCount++, renderMeanings()) : goToNextWord();
     }
 
-    // --- 書きモード キャンバス描画＆全消し＆長押しメニュー復帰 ---
+    // --- 書きモード キャンバス描画（ペンのみ）＆全消し＆長押しメニュー復帰 ---
     function resizeCanvas() {
       const rect = writeAreaEl.getBoundingClientRect();
       const dpr = window.devicePixelRatio || 1;
@@ -450,14 +454,21 @@
     canvas.addEventListener('pointerdown', e => {
       if (!isWriteMode) return;
       e.preventDefault();
-      canvas.setPointerCapture(e.pointerId);
-      isDrawing = true;
+      isDrawing = false;
       hasMoved = false;
       isWriteLongPress = false;
-      const pos = getCanvasPos(e);
-      lastX = pos.x; lastY = pos.y;
       clearTimeout(ocrTimer);
 
+      const isPen = e.pointerType === 'pen';
+      const pos = getCanvasPos(e);
+      lastX = pos.x; lastY = pos.y;
+
+      if (isPen) {
+        canvas.setPointerCapture(e.pointerId);
+        isDrawing = true;
+      }
+
+      // 動かさずに1秒長押しでメニューへ戻る（ペン・指ともに長押しメニュー復帰は維持）
       writePressTimer = setTimeout(() => {
         if (!hasMoved) {
           isWriteLongPress = true;
@@ -467,7 +478,7 @@
     });
 
     canvas.addEventListener('pointermove', e => {
-      if (!isDrawing || !isWriteMode) return;
+      if (!isWriteMode) return;
       e.preventDefault();
       const pos = getCanvasPos(e);
       const dist = Math.hypot(pos.x - lastX, pos.y - lastY);
@@ -475,9 +486,10 @@
         hasMoved = true;
         clearTimeout(writePressTimer);
       }
-      if (hasMoved) {
+      // ペンのみ描画
+      if (isDrawing && e.pointerType === 'pen' && hasMoved) {
         ctx.strokeStyle = getInkColor();
-        ctx.lineWidth = e.pointerType === 'pen' ? 4 : 5;
+        ctx.lineWidth = 4;
         ctx.beginPath();
         ctx.moveTo(lastX, lastY);
         ctx.lineTo(pos.x, pos.y);
@@ -488,12 +500,14 @@
     });
 
     function endDraw(e) {
-      if (!isDrawing) return;
+      if (!isWriteMode) return;
+      const wasDrawing = isDrawing;
       isDrawing = false;
       clearTimeout(writePressTimer);
       writeAreaEl.classList.remove('press-gray');
 
       if (isWriteLongPress) {
+        isWriteLongPress = false;
         showMenu();
         return;
       }
@@ -501,7 +515,7 @@
         clearCanvas();
         return;
       }
-      if (hasInk) {
+      if (wasDrawing && e.pointerType === 'pen' && hasInk) {
         clearTimeout(ocrTimer);
         ocrTimer = setTimeout(runOCRCheck, 600);
       }
@@ -514,22 +528,19 @@
     async function initOCRWorker() {
       if (ocrWorker || typeof Tesseract === 'undefined') return;
       try {
-        ocrStatusEl.innerText = '認識準備中...';
         ocrWorker = await Tesseract.createWorker('eng');
         await ocrWorker.setParameters({
           tessedit_char_whitelist: 'abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ- \'',
           tessedit_pageseg_mode: '7'
         });
-        ocrStatusEl.innerText = '';
       } catch (err) {
-        ocrStatusEl.innerText = '認識エラー';
+        ocrStatusEl.innerText = '';
       }
     }
 
     async function runOCRCheck() {
       if (!isWriteMode || !hasInk || isRecognizing || !ocrWorker) return;
       isRecognizing = true;
-      ocrStatusEl.innerText = '判定中...';
 
       try {
         const offCanvas = document.createElement('canvas');
@@ -553,14 +564,13 @@
         const recognized = text.toLowerCase().replace(/[^a-z]/g, '');
         const target = activeWords[currentWordIndex].word.toLowerCase().replace(/[^a-z]/g, '');
 
+        ocrStatusEl.innerText = recognized;
+
         if (recognized && recognized === target) {
-          ocrStatusEl.innerText = '正解！';
           writeAreaEl.classList.add('correct-flash');
           setTimeout(() => {
             if (isWriteMode) goToNextWord();
           }, 250);
-        } else {
-          ocrStatusEl.innerText = recognized ? `認識: ${recognized}` : '';
         }
       } catch (e) {
         ocrStatusEl.innerText = '';
