@@ -7,19 +7,24 @@
   <link rel="preconnect" href="https://fonts.googleapis.com">
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
   <link href="https://fonts.googleapis.com/css2?family=Zen+Kaku+Gothic+New:wght@400;700&display=swap" rel="stylesheet">
+  <!-- 手書き文字認識(OCR)用ライブラリ -->
+  <script src="https://cdn.jsdelivr.net/npm/tesseract.js@5/dist/tesseract.min.js"></script>
   <style>
     :root {
       --bg-color: #f5f5f7; --color-gray: #e4e4e8; --color-light-gray: #f0f0f2;
       --text-color: #000; --meaning-color: #ff6b00; --badge-text: #000; --press-red: #ffcccc;
+      --line-color: #888; --baseline-red: #ff3b30; --correct-green: #d4f8e8;
     }
     body.dark-mode {
       --bg-color: #121212; --color-gray: #2a2a2c; --color-light-gray: #1c1c1e;
       --text-color: #fff; --meaning-color: #ff8533; --badge-text: #fff; --press-red: #4a2424;
+      --line-color: #666; --baseline-red: #ff453a; --correct-green: #1e4632;
     }
     @media (prefers-color-scheme: dark) {
       body:not(.light-mode) {
         --bg-color: #121212; --color-gray: #2a2a2c; --color-light-gray: #1c1c1e;
         --text-color: #fff; --meaning-color: #ff8533; --badge-text: #fff; --press-red: #4a2424;
+        --line-color: #666; --baseline-red: #ff453a; --correct-green: #1e4632;
       }
     }
     * { box-sizing: border-box; margin: 0; padding: 0; }
@@ -29,16 +34,40 @@
       background-color: var(--bg-color); color: var(--text-color);
       display: flex; flex-direction: column; user-select: none; -webkit-user-select: none; overflow: hidden;
     }
-    .header-area { flex: 1; display: flex; justify-content: center; align-items: center; padding: 16px; }
+    .header-area { flex: 1; display: flex; justify-content: center; align-items: center; padding: 16px; position: relative; }
     .title-card {
       width: 100%; height: 100%; background-color: var(--color-light-gray); border-radius: 16px;
       display: flex; justify-content: center; align-items: center; padding: 16px;
       text-align: center; font-size: 2.2rem; word-break: break-all; cursor: pointer; border: 2px solid transparent;
-      overflow-x: auto; white-space: nowrap; scrollbar-width: none;
+      overflow-x: auto; white-space: nowrap; scrollbar-width: none; position: relative;
     }
     .title-card::-webkit-scrollbar { display: none; }
     .title-card.important { border-color: #ff3b30; }
     .title-card.press-gray { background-color: var(--color-gray) !important; }
+
+    /* 書きモード用コンテナ・4本罫線・キャンバス */
+    .write-area {
+      width: 100%; height: 100%; background-color: var(--color-light-gray); border-radius: 16px;
+      position: relative; overflow: hidden; border: 2px solid transparent;
+      touch-action: none; display: none; transition: background-color 0.2s;
+    }
+    .write-area.important { border-color: #ff3b30; }
+    .write-area.press-gray { background-color: var(--color-gray) !important; }
+    .write-area.correct-flash { background-color: var(--correct-green) !important; border-color: #34c759 !important; }
+
+    .guidelines {
+      position: absolute; inset: 0; pointer-events: none;
+      display: flex; flex-direction: column; justify-content: space-evenly; padding: 18px 20px;
+    }
+    .guide-line { width: 100%; height: 0; border-top: 2px dashed var(--line-color); opacity: 0.6; }
+    .guide-line.baseline { border-top: 2px solid var(--baseline-red); opacity: 0.9; }
+
+    #drawCanvas { position: absolute; inset: 0; width: 100%; height: 100%; touch-action: none; cursor: crosshair; }
+
+    .ocr-status {
+      position: absolute; top: 8px; right: 12px; font-size: 0.75rem; color: var(--line-color);
+      pointer-events: none; opacity: 0.8;
+    }
 
     .content-area { flex: 2; padding: 0 16px 16px; overflow-y: auto; display: flex; flex-direction: column; gap: 12px; position: relative; }
     .meaning-tap-left, .meaning-tap-right {
@@ -75,7 +104,19 @@
 </head>
 <body oncontextmenu="return false;">
 
-  <div class="header-area"><div id="mainDisplay" class="title-card"></div></div>
+  <div class="header-area">
+    <div id="mainDisplay" class="title-card"></div>
+    <div id="writeArea" class="write-area">
+      <div class="guidelines">
+        <div class="guide-line"></div>
+        <div class="guide-line"></div>
+        <div class="guide-line baseline"></div>
+        <div class="guide-line"></div>
+      </div>
+      <canvas id="drawCanvas"></canvas>
+      <div id="ocrStatus" class="ocr-status"></div>
+    </div>
+  </div>
   <div id="contentContainer" class="content-area">
     <div id="meaningTapLeft" class="meaning-tap-left" onclick="handleMeaningLeftClick()" style="display:none;"></div>
     <div id="meaningTapRight" class="meaning-tap-right" onclick="handleMeaningRightClick()" style="display:none;"></div>
@@ -88,8 +129,21 @@
     const ALL_POS = ['自', '他', '名', '形', '副', '前', '接'];
 
     let notebooks = [], currentNotebookIndex = 0, currentSectionIndex = 0, currentWordIndex = 0;
-    let activeWords = [], visibleMeaningCount = 0, isStudyMode = false, headerPressTimer = null, isHeaderLongPress = false;
+    let activeWords = [], visibleMeaningCount = 0, isStudyMode = false, isWriteMode = false;
+    let headerPressTimer = null, isHeaderLongPress = false;
     let importantMap = JSON.parse(localStorage.getItem('importantWordsMap') || '{}');
+
+    // ダブルタップ判定用
+    let lastMenuTapTime = 0, lastMenuTapIdx = -1, singleTapTimer = null;
+
+    // キャンバス・OCR用
+    const writeAreaEl = document.getElementById('writeArea');
+    const canvas = document.getElementById('drawCanvas');
+    const ctx = canvas.getContext('2d');
+    const ocrStatusEl = document.getElementById('ocrStatus');
+    let isDrawing = false, hasMoved = false, lastX = 0, lastY = 0;
+    let writePressTimer = null, isWriteLongPress = false;
+    let ocrTimer = null, isRecognizing = false, hasInk = false, ocrWorker = null;
 
     function loadDataWithJSONP() {
       const docId = SPREADSHEET_URL.match(/\/d\/([^\/]+)/)?.[1];
@@ -153,11 +207,15 @@
     function showMenu(e) {
       if (e) e.stopPropagation();
       isStudyMode = false;
+      isWriteMode = false;
+      clearTimeout(ocrTimer);
       const container = document.getElementById('listContent');
       container.innerHTML = '';
       document.getElementById('meaningTapLeft').style.display = document.getElementById('meaningTapRight').style.display = 'none';
       
       const mainDisplay = document.getElementById('mainDisplay');
+      mainDisplay.style.display = 'flex';
+      writeAreaEl.style.display = 'none';
       mainDisplay.classList.remove('important', 'press-gray');
       if (!notebooks.length) return;
       mainDisplay.innerText = notebooks[currentNotebookIndex].title;
@@ -168,7 +226,7 @@
         card.className = 'item-card menu-card';
         card.innerHTML = `<span class="section-text">${sec.title}</span><span class="count-badge">${sec.words.length}</span><span class="important-count-badge">${impCount}</span>`;
 
-        let timer1, timer2, pressMode = 'normal';
+        let timer1, timer2, pressMode = 'normal', isLongPress = false;
         const clearTimers = () => {
           clearTimeout(timer1); clearTimeout(timer2);
           card.classList.remove('press-gray', 'press-red');
@@ -176,10 +234,34 @@
 
         card.addEventListener('pointerdown', () => {
           pressMode = 'normal';
-          timer1 = setTimeout(() => { pressMode = 'shuffle'; card.classList.add('press-gray'); }, 1000);
-          timer2 = setTimeout(() => { pressMode = 'important'; card.classList.remove('press-gray'); card.classList.add('press-red'); }, 2000);
+          isLongPress = false;
+          timer1 = setTimeout(() => { pressMode = 'shuffle'; isLongPress = true; card.classList.add('press-gray'); }, 1000);
+          timer2 = setTimeout(() => { pressMode = 'important'; isLongPress = true; card.classList.remove('press-gray'); card.classList.add('press-red'); }, 2000);
         });
-        card.addEventListener('pointerup', () => { clearTimers(); startSection(idx, pressMode); });
+
+        card.addEventListener('pointerup', () => {
+          clearTimers();
+          if (isLongPress) {
+            clearTimeout(singleTapTimer);
+            lastMenuTapTime = 0;
+            startSection(idx, pressMode);
+            return;
+          }
+          const now = Date.now();
+          if (lastMenuTapIdx === idx && now - lastMenuTapTime < 350) {
+            // ダブルクリック（ダブルタップ）→ 書きモード起動
+            clearTimeout(singleTapTimer);
+            lastMenuTapTime = 0;
+            startSection(idx, 'write');
+          } else {
+            lastMenuTapTime = now;
+            lastMenuTapIdx = idx;
+            clearTimeout(singleTapTimer);
+            singleTapTimer = setTimeout(() => {
+              startSection(idx, 'normal');
+            }, 350);
+          }
+        });
         ['pointerleave', 'pointercancel'].forEach(ev => card.addEventListener(ev, clearTimers));
 
         container.appendChild(card);
@@ -198,9 +280,21 @@
           [words[i], words[j]] = [words[j], words[i]];
         }
       }
-      currentSectionIndex = sectionIndex; currentWordIndex = 0; isStudyMode = true; activeWords = words;
+      currentSectionIndex = sectionIndex;
+      currentWordIndex = 0;
+      isStudyMode = true;
+      isWriteMode = (mode === 'write');
+      activeWords = words;
+
       document.getElementById('meaningTapLeft').style.display = document.getElementById('meaningTapRight').style.display = 'block';
-      setupWord();
+      document.getElementById('mainDisplay').style.display = isWriteMode ? 'none' : 'flex';
+      writeAreaEl.style.display = isWriteMode ? 'block' : 'none';
+
+      if (isWriteMode) {
+        resizeCanvas();
+        initOCRWorker();
+      }
+      setupWord(isWriteMode);
     }
 
     function setupWord(fullMeanings = false) {
@@ -210,7 +304,15 @@
       mainDisplay.innerText = wordData.word;
       mainDisplay.classList.remove('press-gray');
       mainDisplay.classList.toggle('important', !!importantMap[wordData.word]);
-      visibleMeaningCount = fullMeanings ? wordData.validMeanings.length : 0;
+      writeAreaEl.classList.toggle('important', !!importantMap[wordData.word]);
+      writeAreaEl.classList.remove('correct-flash', 'press-gray');
+
+      if (isWriteMode) {
+        clearCanvas();
+        visibleMeaningCount = wordData.validMeanings.length;
+      } else {
+        visibleMeaningCount = fullMeanings ? wordData.validMeanings.length : 0;
+      }
       renderMeanings();
     }
 
@@ -220,6 +322,7 @@
       importantMap[word] = !importantMap[word];
       localStorage.setItem('importantWordsMap', JSON.stringify(importantMap));
       document.getElementById('mainDisplay').classList.toggle('important', importantMap[word]);
+      writeAreaEl.classList.toggle('important', importantMap[word]);
     }
 
     function renderMeanings() {
@@ -248,7 +351,7 @@
       }
     }
 
-    const goToNextWord = () => currentWordIndex < activeWords.length - 1 ? (currentWordIndex++, setupWord()) : showMenu();
+    const goToNextWord = () => currentWordIndex < activeWords.length - 1 ? (currentWordIndex++, setupWord(isWriteMode)) : showMenu();
 
     function toggleDarkMode() {
       const body = document.body;
@@ -258,6 +361,7 @@
       else body.className = isSystemDark ? 'light-mode' : 'dark-mode';
     }
 
+    // --- 通常モード ヘッダー操作 ---
     const mainDisplayEl = document.getElementById('mainDisplay');
     const cancelHeaderPress = () => {
       if (headerPressTimer) clearTimeout(headerPressTimer);
@@ -288,15 +392,178 @@
 
     ['pointercancel', 'pointerleave'].forEach(ev => mainDisplayEl.addEventListener(ev, cancelHeaderPress));
 
+    // --- 意味エリア 左右タップ操作 ---
     function handleMeaningLeftClick() {
       if (!isStudyMode) return;
+      if (isWriteMode) {
+        if (currentWordIndex > 0) { currentWordIndex--; setupWord(true); }
+        return;
+      }
       if (visibleMeaningCount > 0) { visibleMeaningCount--; renderMeanings(); }
       else if (currentWordIndex > 0) { currentWordIndex--; setupWord(true); }
     }
 
     function handleMeaningRightClick() {
       if (!isStudyMode) return;
+      if (isWriteMode) {
+        goToNextWord();
+        return;
+      }
       visibleMeaningCount < activeWords[currentWordIndex].validMeanings.length ? (visibleMeaningCount++, renderMeanings()) : goToNextWord();
+    }
+
+    // --- 書きモード キャンバス描画＆全消し＆長押しメニュー復帰 ---
+    function resizeCanvas() {
+      const rect = writeAreaEl.getBoundingClientRect();
+      const dpr = window.devicePixelRatio || 1;
+      canvas.width = rect.width * dpr;
+      canvas.height = rect.height * dpr;
+      ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+      ctx.lineCap = 'round';
+      ctx.lineJoin = 'round';
+    }
+    window.addEventListener('resize', () => { if (isWriteMode) resizeCanvas(); });
+
+    function clearCanvas() {
+      const rect = writeAreaEl.getBoundingClientRect();
+      ctx.clearRect(0, 0, rect.width, rect.height);
+      hasInk = false;
+      clearTimeout(ocrTimer);
+      ocrStatusEl.innerText = '';
+    }
+
+    const getCanvasPos = (e) => {
+      const rect = canvas.getBoundingClientRect();
+      return { x: e.clientX - rect.left, y: e.clientY - rect.top };
+    };
+
+    const getInkColor = () => getComputedStyle(document.body).getPropertyValue('--text-color').trim() || '#000';
+
+    canvas.addEventListener('pointerdown', e => {
+      if (!isWriteMode) return;
+      e.preventDefault();
+      canvas.setPointerCapture(e.pointerId);
+      isDrawing = true;
+      hasMoved = false;
+      isWriteLongPress = false;
+      const pos = getCanvasPos(e);
+      lastX = pos.x; lastY = pos.y;
+      clearTimeout(ocrTimer);
+
+      // 動かさずに1秒長押しでメニューへ戻る
+      writePressTimer = setTimeout(() => {
+        if (!hasMoved) {
+          isWriteLongPress = true;
+          writeAreaEl.classList.add('press-gray');
+        }
+      }, 1000);
+    });
+
+    canvas.addEventListener('pointermove', e => {
+      if (!isDrawing || !isWriteMode) return;
+      e.preventDefault();
+      const pos = getCanvasPos(e);
+      const dist = Math.hypot(pos.x - lastX, pos.y - lastY);
+      if (dist > 3) {
+        hasMoved = true;
+        clearTimeout(writePressTimer);
+      }
+      if (hasMoved) {
+        ctx.strokeStyle = getInkColor();
+        ctx.lineWidth = e.pointerType === 'pen' ? 4 : 5;
+        ctx.beginPath();
+        ctx.moveTo(lastX, lastY);
+        ctx.lineTo(pos.x, pos.y);
+        ctx.stroke();
+        hasInk = true;
+        lastX = pos.x; lastY = pos.y;
+      }
+    });
+
+    function endDraw(e) {
+      if (!isDrawing) return;
+      isDrawing = false;
+      clearTimeout(writePressTimer);
+      writeAreaEl.classList.remove('press-gray');
+
+      if (isWriteLongPress) {
+        showMenu();
+        return;
+      }
+      if (!hasMoved) {
+        // 線を引かずに短くタップ → 全消し
+        clearCanvas();
+        return;
+      }
+      if (hasInk) {
+        clearTimeout(ocrTimer);
+        ocrTimer = setTimeout(runOCRCheck, 600);
+      }
+    }
+
+    canvas.addEventListener('pointerup', endDraw);
+    canvas.addEventListener('pointercancel', endDraw);
+
+    // --- OCR初期化＆正誤判定 ---
+    async function initOCRWorker() {
+      if (ocrWorker || typeof Tesseract === 'undefined') return;
+      try {
+        ocrStatusEl.innerText = '認識準備中...';
+        ocrWorker = await Tesseract.createWorker('eng');
+        await ocrWorker.setParameters({
+          tessedit_char_whitelist: 'abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ- \'',
+          tessedit_pageseg_mode: '7' // 1行のテキストとして認識
+        });
+        ocrStatusEl.innerText = '';
+      } catch (err) {
+        ocrStatusEl.innerText = '認識エラー';
+      }
+    }
+
+    async function runOCRCheck() {
+      if (!isWriteMode || !hasInk || isRecognizing || !ocrWorker) return;
+      isRecognizing = true;
+      ocrStatusEl.innerText = '判定中...';
+
+      try {
+        // OCR精度向上のため、白背景＋黒文字のオフスクリーンキャンバスを作成
+        const offCanvas = document.createElement('canvas');
+        offCanvas.width = canvas.width;
+        offCanvas.height = canvas.height;
+        const offCtx = offCanvas.getContext('2d');
+        offCtx.fillStyle = '#FFFFFF';
+        offCtx.fillRect(0, 0, offCanvas.width, offCanvas.height);
+
+        // 描かれた線をコピーし、ダークモード時の白線も黒線に変換する
+        offCtx.drawImage(canvas, 0, 0);
+        const imgData = offCtx.getImageData(0, 0, offCanvas.width, offCanvas.height);
+        const data = imgData.data;
+        for (let i = 0; i < data.length; i += 4) {
+          // 少しでも白以外のピクセルがあれば真っ黒に強調
+          if (data[i] < 245 || data[i+1] < 245 || data[i+2] < 245) {
+            data[i] = 0; data[i+1] = 0; data[i+2] = 0;
+          }
+        }
+        offCtx.putImageData(imgData, 0, 0);
+
+        const { data: { text } } = await ocrWorker.recognize(offCanvas);
+        const recognized = text.toLowerCase().replace(/[^a-z]/g, '');
+        const target = activeWords[currentWordIndex].word.toLowerCase().replace(/[^a-z]/g, '');
+
+        if (recognized && recognized === target) {
+          ocrStatusEl.innerText = '正解！';
+          writeAreaEl.classList.add('correct-flash');
+          setTimeout(() => {
+            if (isWriteMode) goToNextWord();
+          }, 250);
+        } else {
+          ocrStatusEl.innerText = recognized ? `認識: ${recognized}` : '';
+        }
+      } catch (e) {
+        ocrStatusEl.innerText = '';
+      } finally {
+        isRecognizing = false;
+      }
     }
 
     window.addEventListener('DOMContentLoaded', loadDataWithJSONP);
