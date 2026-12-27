@@ -54,7 +54,7 @@
       font-size: 0.7rem; line-height: 1; opacity: 0.55; pointer-events: none;
     }
 
-    /* 書きモード用コンテナ・4本罫線・フォント文字レイヤー・キャンバス */
+    /* 書きモード用コンテナ・4本罫線・キャンバス */
     .write-area {
       width: 100%; height: 100%; background-color: var(--write-bg); border-radius: 16px;
       position: relative; overflow: hidden; border: 2px solid transparent;
@@ -74,37 +74,11 @@
       stroke: var(--baseline-red); stroke-width: 1.5; opacity: 0.9;
     }
 
-    .typed-layer {
-      position: absolute; inset: 0; pointer-events: none; z-index: 1;
-    }
-    .typed-char {
-      position: absolute;
-      font-family: "Zen Kaku Gothic New", sans-serif;
-      font-weight: 700;
-      color: var(--text-color);
-      line-height: 1;
-      transform: translateY(-80%);
-      user-select: none;
-      transition: opacity 0.12s ease;
-    }
-
     #drawCanvas { position: absolute; inset: 0; width: 100%; height: 100%; touch-action: none; cursor: crosshair; z-index: 2; }
 
-    .write-top-bar {
-      position: absolute; top: 8px; right: 12px; z-index: 4;
-      display: flex; align-items: center; gap: 8px;
-    }
     .ocr-status {
-      font-size: 0.85rem; color: var(--line-color);
-      pointer-events: none; opacity: 0.9;
-    }
-    .api-key-btn {
-      font-size: 0.68rem; padding: 2px 7px; border-radius: 6px;
-      border: 1px solid var(--line-color); background: transparent;
-      color: var(--line-color); cursor: pointer; opacity: 0.8;
-    }
-    .api-key-btn.has-key {
-      border-color: #34c759; color: #34c759;
+      position: absolute; top: 8px; right: 12px; font-size: 0.9rem; color: var(--line-color);
+      pointer-events: none; opacity: 0.9; z-index: 3;
     }
 
     .content-area { flex: 2; padding: 0 16px 16px; overflow-y: auto; display: flex; flex-direction: column; gap: 12px; position: relative; }
@@ -146,7 +120,7 @@
   <div class="header-area">
     <div id="mainDisplay" class="title-card">
       <span id="notebookTitleText"></span>
-      <span id="versionTag" class="version-tag">v1.0.6</span>
+      <span id="versionTag" class="version-tag">v1.0.7</span>
     </div>
     <div id="writeArea" class="write-area">
       <!-- 4本罫線（y: 32, 44, 56[赤実線], 68） -->
@@ -156,12 +130,8 @@
         <line x1="5" y1="56" x2="95" y2="56" class="base-line" vector-effect="non-scaling-stroke" />
         <line x1="5" y1="68" x2="95" y2="68" class="dash-line" vector-effect="non-scaling-stroke" />
       </svg>
-      <div id="typedLayer" class="typed-layer"></div>
       <canvas id="drawCanvas"></canvas>
-      <div class="write-top-bar">
-        <span id="ocrStatus" class="ocr-status"></span>
-        <button id="apiKeyBtn" class="api-key-btn" type="button" onclick="promptApiKey(event)">API Key</button>
-      </div>
+      <div id="ocrStatus" class="ocr-status"></div>
     </div>
   </div>
   <div id="contentContainer" class="content-area">
@@ -174,51 +144,35 @@
     const SPREADSHEET_URL = 'https://docs.google.com/spreadsheets/d/1q-6G7DKJsIpwDOHOITS3Yqn1hJu9R1hKo1OFuJVLcyI/edit?gid=0#gid=0';
     const SHEET_TARGETS = ['vocabularies1', 'vocabularies2']; 
     const ALL_POS = ['自', '他', '名', '形', '副', '前', '接'];
-    const GEMINI_MODEL = 'gemini-2.5-flash';
+
+    // バックエンドプロキシ経由でGeminiに手書き画像を送信するエンドポイント（未設定時はローカル判定にフォールバック）
+    const GEMINI_PROXY_ENDPOINT = '';
 
     let notebooks = [], currentNotebookIndex = 0, currentSectionIndex = 0, currentWordIndex = 0;
     let activeWords = [], visibleMeaningCount = 0, isStudyMode = false, isWriteMode = false;
     let headerPressTimer = null, isHeaderLongPress = false;
     let importantMap = JSON.parse(localStorage.getItem('importantWordsMap') || '{}');
-    let geminiApiKey = localStorage.getItem('geminiApiKey') || '';
 
-    // キャンバス・フォント変換・認識用
+    // キャンバス・ストローク管理用
     const writeAreaEl = document.getElementById('writeArea');
-    const typedLayerEl = document.getElementById('typedLayer');
     const canvas = document.getElementById('drawCanvas');
     const ctx = canvas.getContext('2d');
     const ocrStatusEl = document.getElementById('ocrStatus');
-    const apiKeyBtnEl = document.getElementById('apiKeyBtn');
     const notebookTitleTextEl = document.getElementById('notebookTitleText');
     const versionTagEl = document.getElementById('versionTag');
 
     const PEN_WIDTH = 2.2;
+    const STROKE_HIT_THRESHOLD = 14;
 
-    let typedChars = [];
-    let nextCharId = 1;
-
-    let currentStrokes = [];
+    // 確定した一画ごとのストローク配列: Array<{ points: Array<{x, y}> }>
+    let strokes = [];
     let activeStroke = null;
+    let activePointerId = null;
     let isDrawing = false, hasMoved = false, isScrubbing = false;
     let prevPt = null, prevMidPt = null;
     let scrubTrack = [];
     let writePressTimer = null, isWriteLongPress = false;
-    let commitTimer = null, isRecognizing = false;
-
-    function updateApiKeyButton() {
-      apiKeyBtnEl.classList.toggle('has-key', !!geminiApiKey);
-      apiKeyBtnEl.innerText = geminiApiKey ? 'API Key ✓' : 'API Key';
-    }
-
-    function promptApiKey(e) {
-      e.stopPropagation();
-      const input = window.prompt('Gemini APIキーを入力してください（ブラウザ内に保存されます）:', geminiApiKey);
-      if (input !== null) {
-        geminiApiKey = input.trim();
-        localStorage.setItem('geminiApiKey', geminiApiKey);
-        updateApiKeyButton();
-      }
-    }
+    let recognizeTimer = null, isRecognizing = false;
 
     function loadDataWithJSONP() {
       const docId = SPREADSHEET_URL.match(/\/d\/([^\/]+)/)?.[1];
@@ -283,7 +237,7 @@
       if (e) e.stopPropagation();
       isStudyMode = false;
       isWriteMode = false;
-      clearTimeout(commitTimer);
+      clearTimeout(recognizeTimer);
       const container = document.getElementById('listContent');
       container.innerHTML = '';
       document.getElementById('meaningTapLeft').style.display = document.getElementById('meaningTapRight').style.display = 'none';
@@ -359,7 +313,6 @@
       writeAreaEl.style.display = isWriteMode ? 'block' : 'none';
 
       if (isWriteMode) {
-        updateApiKeyButton();
         resizeCanvas();
       }
       setupWord(isWriteMode);
@@ -481,7 +434,7 @@
       visibleMeaningCount < activeWords[currentWordIndex].validMeanings.length ? (visibleMeaningCount++, renderMeanings()) : goToNextWord();
     }
 
-    // --- 書きモード キャンバス＆フォント変換＆スクラブ消しゴム（フォント化後のみ） ---
+    // --- 書きモード キャンバス描画＆ストローク消しゴム＆全体Gemini送信 ---
     function resizeCanvas() {
       const rect = writeAreaEl.getBoundingClientRect();
       const dpr = window.devicePixelRatio || 1;
@@ -490,25 +443,58 @@
       ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
       ctx.lineCap = 'round';
       ctx.lineJoin = 'round';
-      renderTypedChars();
+      redrawAllStrokes();
     }
     window.addEventListener('resize', () => { if (isWriteMode) resizeCanvas(); });
 
-    function clearStrokeCanvasOnly() {
+    function redrawAllStrokes() {
       const rect = writeAreaEl.getBoundingClientRect();
       ctx.clearRect(0, 0, rect.width, rect.height);
-      currentStrokes = [];
-      activeStroke = null;
+      const color = getInkColor();
+      ctx.strokeStyle = color;
+      ctx.lineWidth = PEN_WIDTH;
+      ctx.lineCap = 'round';
+      ctx.lineJoin = 'round';
+
+      const all = activeStroke ? [...strokes, { points: activeStroke }] : strokes;
+      all.forEach(s => {
+        const pts = s.points;
+        if (!pts || !pts.length) return;
+        if (pts.length === 1) {
+          ctx.beginPath();
+          ctx.arc(pts[0].x, pts[0].y, PEN_WIDTH / 2, 0, Math.PI * 2);
+          ctx.fillStyle = color;
+          ctx.fill();
+          return;
+        }
+        ctx.beginPath();
+        ctx.moveTo(pts[0].x, pts[0].y);
+        let mid = pts[0];
+        for (let i = 1; i < pts.length; i++) {
+          const nextMid = { x: (pts[i - 1].x + pts[i].x) / 2, y: (pts[i - 1].y + pts[i].y) / 2 };
+          ctx.moveTo(mid.x, mid.y);
+          ctx.quadraticCurveTo(pts[i - 1].x, pts[i - 1].y, nextMid.x, nextMid.y);
+          ctx.stroke();
+          mid = nextMid;
+        }
+        const last = pts[pts.length - 1];
+        ctx.beginPath();
+        ctx.moveTo(mid.x, mid.y);
+        ctx.lineTo(last.x, last.y);
+        ctx.stroke();
+      });
     }
 
     function clearAllWriteContent() {
-      clearStrokeCanvasOnly();
-      typedChars = [];
+      strokes = [];
+      activeStroke = null;
+      activePointerId = null;
+      isDrawing = false;
       isScrubbing = false;
       scrubTrack = [];
-      clearTimeout(commitTimer);
-      renderTypedChars();
+      clearTimeout(recognizeTimer);
       ocrStatusEl.innerText = '';
+      redrawAllStrokes();
     }
 
     const getCanvasPos = (e) => {
@@ -518,68 +504,40 @@
 
     const getInkColor = () => getComputedStyle(document.body).getPropertyValue('--text-color').trim() || '#000';
 
-    function getBaselineY() {
-      return writeAreaEl.getBoundingClientRect().height * 0.56;
+    // 点と線分の距離
+    function distToSegment(p, v, w) {
+      const l2 = (w.x - v.x) ** 2 + (w.y - v.y) ** 2;
+      if (l2 === 0) return Math.hypot(p.x - v.x, p.y - v.y);
+      let t = ((p.x - v.x) * (w.x - v.x) + (p.y - v.y) * (w.y - v.y)) / l2;
+      t = Math.max(0, Math.min(1, t));
+      return Math.hypot(p.x - (v.x + t * (w.x - v.x)), p.y - (v.y + t * (w.y - v.y)));
     }
 
-    function renderTypedChars() {
-      typedChars.sort((a, b) => a.x - b.x);
-      typedLayerEl.innerHTML = '';
-      const baselineY = getBaselineY();
-      const fontSize = Math.max(28, Math.min(48, writeAreaEl.getBoundingClientRect().height * 0.26));
-
-      typedChars.forEach(item => {
-        const span = document.createElement('span');
-        span.className = 'typed-char';
-        span.dataset.charId = item.id;
-        span.innerText = item.char;
-        span.style.left = `${item.x}px`;
-        span.style.top = `${baselineY}px`;
-        span.style.fontSize = `${fontSize}px`;
-        item.width = fontSize * 0.62;
-        item.height = fontSize * 0.9;
-        typedLayerEl.appendChild(span);
+    // 指定座標に最も近いストローク（一画）のインデックスを返す
+    function findStrokeIndexAt(pt) {
+      let bestIdx = -1;
+      let bestDist = STROKE_HIT_THRESHOLD;
+      strokes.forEach((s, idx) => {
+        const pts = s.points;
+        if (!pts || !pts.length) return;
+        if (pts.length === 1) {
+          const d = Math.hypot(pt.x - pts[0].x, pt.y - pts[0].y);
+          if (d < bestDist) { bestDist = d; bestIdx = idx; }
+          return;
+        }
+        for (let i = 0; i < pts.length - 1; i++) {
+          const d = distToSegment(pt, pts[i], pts[i + 1]);
+          if (d < bestDist) { bestDist = d; bestIdx = idx; }
+        }
       });
-
-      updateRecognizedDisplay();
+      return bestIdx;
     }
 
-    function updateRecognizedDisplay() {
-      const currentText = typedChars.map(c => c.char).join('');
-      ocrStatusEl.innerText = currentText;
-      checkAnswerMatch(currentText);
-    }
-
-    function checkAnswerMatch(currentText) {
-      if (!isWriteMode || !activeWords.length) return;
-      const recognized = currentText.toLowerCase().replace(/[^a-z]/g, '');
-      const target = activeWords[currentWordIndex].word.toLowerCase().replace(/[^a-z]/g, '');
-      if (recognized && recognized === target) {
-        writeAreaEl.classList.add('correct-flash');
-        setTimeout(() => {
-          if (isWriteMode) goToNextWord();
-        }, 250);
-      }
-    }
-
-    function findTypedCharIndexAt(pt) {
-      if (!typedChars.length) return -1;
-      const baselineY = getBaselineY();
-      return typedChars.findIndex(c => {
-        const left = c.x - 10;
-        const right = c.x + (c.width || 24) + 10;
-        const top = baselineY - (c.height || 34) - 12;
-        const bottom = baselineY + 16;
-        return pt.x >= left && pt.x <= right && pt.y >= top && pt.y <= bottom;
-      });
-    }
-
-    function checkScrubbingOnTypedChar(pts) {
+    // くしゃくしゃ判定
+    function checkScrubbing(pts) {
       if (pts.length < 7) return false;
       const recent = pts.slice(-18);
       const last = recent[recent.length - 1];
-      if (findTypedCharIndexAt(last) === -1) return false;
-
       let nearCount = 0;
       let pathLen = 0;
       for (let i = recent.length - 2; i >= 0; i--) {
@@ -591,23 +549,39 @@
       return nearCount >= 2 && pathLen > 35;
     }
 
+    function scheduleRecognition() {
+      clearTimeout(recognizeTimer);
+      if (!strokes.length) {
+        ocrStatusEl.innerText = '';
+        return;
+      }
+      recognizeTimer = setTimeout(recognizeWholeHandwriting, 650);
+    }
+
     canvas.addEventListener('pointerdown', e => {
       if (!isWriteMode) return;
       e.preventDefault();
-      isDrawing = false;
+
+      // 別のポインタが残っていた場合はリセット
+      if (isDrawing && activePointerId !== null && e.pointerId !== activePointerId) {
+        isDrawing = false;
+        activePointerId = null;
+        activeStroke = null;
+      }
+
       hasMoved = false;
       isScrubbing = false;
       isWriteLongPress = false;
-      clearTimeout(commitTimer);
+      clearTimeout(recognizeTimer);
 
-      const isPen = e.pointerType === 'pen';
       const pos = getCanvasPos(e);
       prevPt = pos;
       prevMidPt = pos;
       scrubTrack = [pos];
 
-      if (isPen) {
-        canvas.setPointerCapture(e.pointerId);
+      if (e.pointerType === 'pen') {
+        activePointerId = e.pointerId;
+        try { canvas.setPointerCapture(e.pointerId); } catch (_) {}
         isDrawing = true;
         activeStroke = [pos];
       }
@@ -622,37 +596,40 @@
 
     canvas.addEventListener('pointermove', e => {
       if (!isWriteMode) return;
+      if (e.pointerType !== 'pen') return;
+      if (!isDrawing || e.pointerId !== activePointerId) return;
       e.preventDefault();
+
       const pos = getCanvasPos(e);
       const dist = Math.hypot(pos.x - prevPt.x, pos.y - prevPt.y);
-      if (dist > 2) {
+      if (dist > 1.5) {
         hasMoved = true;
         clearTimeout(writePressTimer);
       }
 
-      if (isDrawing && e.pointerType === 'pen' && hasMoved) {
+      if (hasMoved) {
         scrubTrack.push(pos);
-        if (!isScrubbing && checkScrubbingOnTypedChar(scrubTrack)) {
+        if (!isScrubbing && strokes.length > 0 && checkScrubbing(scrubTrack)) {
           isScrubbing = true;
           activeStroke = null;
-          currentStrokes = [];
-          const rect = writeAreaEl.getBoundingClientRect();
-          ctx.clearRect(0, 0, rect.width, rect.height);
+          redrawAllStrokes();
         }
 
         if (isScrubbing) {
-          const hitIndex = findTypedCharIndexAt(pos);
-          if (hitIndex !== -1) {
-            typedChars.splice(hitIndex, 1);
-            renderTypedChars();
+          const hitIdx = findStrokeIndexAt(pos);
+          if (hitIdx !== -1) {
+            strokes.splice(hitIdx, 1);
+            redrawAllStrokes();
+            scheduleRecognition();
           }
-        } else {
-          if (activeStroke) activeStroke.push(pos);
+        } else if (activeStroke) {
+          activeStroke.push(pos);
           const mid = { x: (prevPt.x + pos.x) / 2, y: (prevPt.y + pos.y) / 2 };
           ctx.save();
-          ctx.globalCompositeOperation = 'source-over';
           ctx.strokeStyle = getInkColor();
           ctx.lineWidth = PEN_WIDTH;
+          ctx.lineCap = 'round';
+          ctx.lineJoin = 'round';
           ctx.beginPath();
           ctx.moveTo(prevMidPt.x, prevMidPt.y);
           ctx.quadraticCurveTo(prevPt.x, prevPt.y, mid.x, mid.y);
@@ -666,10 +643,13 @@
 
     function endDraw(e) {
       if (!isWriteMode) return;
+      if (activePointerId !== null && e.pointerId !== activePointerId) return;
+
       const wasDrawing = isDrawing;
       const wasScrubbing = isScrubbing;
       isDrawing = false;
       isScrubbing = false;
+      activePointerId = null;
       clearTimeout(writePressTimer);
       writeAreaEl.classList.remove('press-gray');
 
@@ -682,23 +662,36 @@
         clearAllWriteContent();
         return;
       }
-      if (wasDrawing && e.pointerType === 'pen' && !wasScrubbing) {
-        if (activeStroke && activeStroke.length >= 2) {
-          currentStrokes.push(activeStroke);
-        }
+      if (wasDrawing && !wasScrubbing && activeStroke && activeStroke.length >= 2) {
+        strokes.push({ points: activeStroke });
         activeStroke = null;
-        clearTimeout(commitTimer);
-        commitTimer = setTimeout(commitStrokesToFont, 420);
+        redrawAllStrokes();
+        scheduleRecognition();
+      } else {
+        activeStroke = null;
+        redrawAllStrokes();
       }
     }
 
     canvas.addEventListener('pointerup', endDraw);
     canvas.addEventListener('pointercancel', endDraw);
 
-    // --- Gemini API による手書き英語認識 ---
-    function strokesToBase64Png(strokes, minX, maxX, minY, maxY) {
-      const pad = 32;
-      const cw = Math.max(60, (maxX - minX) + pad * 2);
+    // --- 手書き文字列全体をGeminiに送信 ---
+    function wholeStrokesToBase64Png() {
+      if (!strokes.length) return '';
+      let minX = Infinity, maxX = -Infinity, minY = Infinity, maxY = -Infinity;
+      strokes.forEach(s => {
+        s.points.forEach(p => {
+          if (p.x < minX) minX = p.x;
+          if (p.x > maxX) maxX = p.x;
+          if (p.y < minY) minY = p.y;
+          if (p.y > maxY) maxY = p.y;
+        });
+      });
+      if (!isFinite(minX)) return '';
+
+      const pad = 36;
+      const cw = Math.max(80, (maxX - minX) + pad * 2);
       const ch = Math.max(60, (maxY - minY) + pad * 2);
       const offCanvas = document.createElement('canvas');
       offCanvas.width = cw * 2;
@@ -708,20 +701,26 @@
       offCtx.fillStyle = '#FFFFFF';
       offCtx.fillRect(0, 0, cw, ch);
       offCtx.strokeStyle = '#000000';
-      offCtx.lineWidth = 4;
+      offCtx.lineWidth = 3.5;
       offCtx.lineCap = 'round';
       offCtx.lineJoin = 'round';
 
-      strokes.forEach(pts => {
-        if (pts.length < 2) return;
+      strokes.forEach(s => {
+        const pts = s.points;
+        if (!pts || pts.length < 2) return;
         offCtx.beginPath();
         offCtx.moveTo(pts[0].x - minX + pad, pts[0].y - minY + pad);
+        let mid = pts[0];
         for (let i = 1; i < pts.length; i++) {
-          const midX = (pts[i - 1].x + pts[i].x) / 2 - minX + pad;
-          const midY = (pts[i - 1].y + pts[i].y) / 2 - minY + pad;
-          offCtx.quadraticCurveTo(pts[i - 1].x - minX + pad, pts[i - 1].y - minY + pad, midX, midY);
+          const nextMid = { x: (pts[i - 1].x + pts[i].x) / 2, y: (pts[i - 1].y + pts[i].y) / 2 };
+          offCtx.moveTo(mid.x - minX + pad, mid.y - minY + pad);
+          offCtx.quadraticCurveTo(pts[i - 1].x - minX + pad, pts[i - 1].y - minY + pad, nextMid.x - minX + pad, nextMid.y - minY + pad);
+          offCtx.stroke();
+          mid = nextMid;
         }
         const last = pts[pts.length - 1];
+        offCtx.beginPath();
+        offCtx.moveTo(mid.x - minX + pad, mid.y - minY + pad);
         offCtx.lineTo(last.x - minX + pad, last.y - minY + pad);
         offCtx.stroke();
       });
@@ -729,107 +728,55 @@
       return offCanvas.toDataURL('image/png').split(',')[1];
     }
 
-    async function recognizeWithGemini(strokes, minX, maxX, minY, maxY) {
-      if (!geminiApiKey) return '';
-      const base64Image = strokesToBase64Png(strokes, minX, maxX, minY, maxY);
+    async function sendWholeImageToGemini(base64Image) {
+      if (!GEMINI_PROXY_ENDPOINT) return '';
       const targetWord = activeWords[currentWordIndex]?.word || '';
-
-      const url = `https://generativelanguage.googleapis.com/v1beta/models/${GEMINI_MODEL}:generateContent?key=${encodeURIComponent(geminiApiKey)}`;
-      const body = {
-        contents: [{
-          parts: [
-            {
-              inlineData: {
-                mimeType: 'image/png',
-                data: base64Image
-              }
-            },
-            {
-              text: `This image shows handwritten English letter(s) written by a learner practicing the word "${targetWord}". Identify the handwritten English letter(s) shown. Return ONLY the lowercase English letters (a-z) with no explanation, punctuation, or spaces.`
-            }
-          ]
-        }],
-        generationConfig: {
-          temperature: 0,
-          maxOutputTokens: 16
-        }
-      };
-
-      const res = await fetch(url, {
+      const res = await fetch(GEMINI_PROXY_ENDPOINT, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(body)
+        body: JSON.stringify({
+          imageBase64: base64Image,
+          mimeType: 'image/png',
+          targetWord,
+          prompt: `Read the handwritten English word in this image. Return ONLY the recognized English word (lowercase letters a-z only) with no extra text.`
+        })
       });
-      if (!res.ok) throw new Error('Gemini API request failed');
+      if (!res.ok) throw new Error('Proxy error');
       const data = await res.json();
-      const rawText = data?.candidates?.[0]?.content?.parts?.[0]?.text || '';
-      return rawText.toLowerCase().replace(/[^a-z]/g, '');
+      const raw = data?.text || data?.word || '';
+      return String(raw).toLowerCase().replace(/[^a-z]/g, '');
     }
 
-    // APIキー未設定時の簡易フォールバック
-    function inferCharFromStrokesFallback(strokes) {
-      const strokeCount = strokes.length;
-      const targetWord = activeWords[currentWordIndex]?.word.toLowerCase() || '';
-      if (strokeCount === 1) return targetWord.match(/[ocaeilnsu]/i)?.[0]?.toLowerCase() || 'o';
-      if (strokeCount === 2) return targetWord.match(/[tfxkdbr]/i)?.[0]?.toLowerCase() || 't';
-      return targetWord.match(/[emwah]/i)?.[0]?.toLowerCase() || 'e';
-    }
-
-    async function commitStrokesToFont() {
-      if (!isWriteMode || !currentStrokes.length || isRecognizing) return;
-      const strokesToCommit = [...currentStrokes];
-      clearStrokeCanvasOnly();
-
-      let minX = Infinity, maxX = -Infinity, minY = Infinity, maxY = -Infinity;
-      strokesToCommit.forEach(pts => {
-        pts.forEach(p => {
-          if (p.x < minX) minX = p.x;
-          if (p.x > maxX) maxX = p.x;
-          if (p.y < minY) minY = p.y;
-          if (p.y > maxY) maxY = p.y;
-        });
-      });
-
-      if (!isFinite(minX)) return;
-      const centerX = (minX + maxX) / 2;
-
+    async function recognizeWholeHandwriting() {
+      if (!isWriteMode || !strokes.length || isRecognizing) return;
       isRecognizing = true;
-      let recognizedText = '';
       try {
-        if (geminiApiKey) {
-          recognizedText = await recognizeWithGemini(strokesToCommit, minX, maxX, minY, maxY);
+        const base64Image = wholeStrokesToBase64Png();
+        if (!base64Image) return;
+
+        let recognized = '';
+        if (GEMINI_PROXY_ENDPOINT) {
+          recognized = await sendWholeImageToGemini(base64Image);
+        }
+
+        if (recognized) {
+          ocrStatusEl.innerText = recognized;
+          const target = activeWords[currentWordIndex].word.toLowerCase().replace(/[^a-z]/g, '');
+          if (recognized === target) {
+            writeAreaEl.classList.add('correct-flash');
+            setTimeout(() => {
+              if (isWriteMode) goToNextWord();
+            }, 250);
+          }
         }
       } catch (e) {
-        recognizedText = '';
+        // 通信失敗時は表示を維持
       } finally {
         isRecognizing = false;
       }
-
-      if (!recognizedText) {
-        recognizedText = inferCharFromStrokesFallback(strokesToCommit);
-      }
-
-      const fontSize = Math.max(28, Math.min(48, writeAreaEl.getBoundingClientRect().height * 0.26));
-      const stepX = fontSize * 0.62;
-      const startX = centerX - (recognizedText.length * stepX) / 2;
-
-      for (let i = 0; i < recognizedText.length; i++) {
-        typedChars.push({
-          id: nextCharId++,
-          char: recognizedText[i],
-          x: startX + i * stepX,
-          y: getBaselineY(),
-          strokes: strokesToCommit
-        });
-      }
-
-      renderTypedChars();
     }
 
-    window.addEventListener('DOMContentLoaded', () => {
-      updateApiKeyButton();
-      loadDataWithJSONP();
-    });
+    window.addEventListener('DOMContentLoaded', loadDataWithJSONP);
   </script>
 </body>
 </html>
