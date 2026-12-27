@@ -54,7 +54,6 @@
       font-size: 0.7rem; line-height: 1; opacity: 0.55; pointer-events: none;
     }
 
-    /* 書きモード用コンテナ・4本罫線・キャンバス */
     .write-area {
       width: 100%; height: 100%; background-color: var(--write-bg); border-radius: 16px;
       position: relative; overflow: hidden; border: 2px solid transparent;
@@ -120,10 +119,9 @@
   <div class="header-area">
     <div id="mainDisplay" class="title-card">
       <span id="notebookTitleText"></span>
-      <span id="versionTag" class="version-tag">v1.0.8</span>
+      <span id="versionTag" class="version-tag">v1.0.9</span>
     </div>
     <div id="writeArea" class="write-area">
-      <!-- 4本罫線（y: 32, 44, 56[赤実線], 68） -->
       <svg class="guidelines-svg" viewBox="0 0 100 100" preserveAspectRatio="none">
         <line x1="5" y1="32" x2="95" y2="32" class="dash-line" vector-effect="non-scaling-stroke" />
         <line x1="5" y1="44" x2="95" y2="44" class="dash-line" vector-effect="non-scaling-stroke" />
@@ -153,7 +151,6 @@
     let headerPressTimer = null, isHeaderLongPress = false;
     let importantMap = JSON.parse(localStorage.getItem('importantWordsMap') || '{}');
 
-    // キャンバス・ストローク管理用
     const writeAreaEl = document.getElementById('writeArea');
     const canvas = document.getElementById('drawCanvas');
     const ctx = canvas.getContext('2d');
@@ -163,7 +160,6 @@
 
     const PEN_WIDTH = 2.2;
 
-    // 確定した一画ごとのストローク配列: Array<{ points: Array<{x, y}> }>
     let strokes = [];
     let activeStroke = null;
     let activePointerId = null;
@@ -172,8 +168,7 @@
     let writePressTimer = null, isWriteLongPress = false;
     let recognizeTimer = null, isRecognizing = false;
 
-    // 二本指ジェスチャー管理用
-    const activeTouchPointers = new Map(); // pointerId -> { startX, startY, moved }
+    const activeTouchPointers = new Map();
     let twoFingerGestureActive = false;
     let twoFingerMoved = false;
     let twoFingerSingleTapTimer = null;
@@ -389,7 +384,6 @@
       else body.className = isSystemDark ? 'light-mode' : 'dark-mode';
     }
 
-    // --- 通常モード ヘッダー操作 ---
     const mainDisplayEl = document.getElementById('mainDisplay');
     const cancelHeaderPress = () => {
       if (headerPressTimer) clearTimeout(headerPressTimer);
@@ -420,7 +414,6 @@
 
     ['pointercancel', 'pointerleave'].forEach(ev => mainDisplayEl.addEventListener(ev, cancelHeaderPress));
 
-    // --- 意味エリア 左右タップ操作 ---
     function handleMeaningLeftClick() {
       if (!isStudyMode) return;
       if (isWriteMode) {
@@ -440,7 +433,6 @@
       visibleMeaningCount < activeWords[currentWordIndex].validMeanings.length ? (visibleMeaningCount++, renderMeanings()) : goToNextWord();
     }
 
-    // --- 書きモード キャンバス描画＆二本指消去＆Gemini正誤判定 ---
     function resizeCanvas() {
       const rect = writeAreaEl.getBoundingClientRect();
       const dpr = window.devicePixelRatio || 1;
@@ -501,7 +493,6 @@
       redrawAllStrokes();
     }
 
-    // 二本指シングルクリック：一画消し
     function undoLastStroke() {
       if (!strokes.length) return;
       strokes.pop();
@@ -527,7 +518,7 @@
         ocrStatusEl.innerText = '';
         return;
       }
-      recognizeTimer = setTimeout(recognizeWholeHandwriting, 650);
+      recognizeTimer = setTimeout(recognizeWholeHandwriting, 850);
     }
 
     function handleTwoFingerTap() {
@@ -535,11 +526,9 @@
       clearTimeout(twoFingerSingleTapTimer);
 
       if (now - lastTwoFingerTapTime < 320) {
-        // 二本指ダブルクリック：全消し
         lastTwoFingerTapTime = 0;
         clearAllWriteContent();
       } else {
-        // 二本指シングルクリック：一画消し
         lastTwoFingerTapTime = now;
         twoFingerSingleTapTimer = setTimeout(() => {
           lastTwoFingerTapTime = 0;
@@ -554,13 +543,11 @@
 
       const pos = getCanvasPos(e);
 
-      // タッチ（指）の追跡：二本指ジェスチャー用
       if (e.pointerType === 'touch') {
         activeTouchPointers.set(e.pointerId, { startX: pos.x, startY: pos.y, moved: false });
         if (activeTouchPointers.size >= 2) {
           twoFingerGestureActive = true;
           twoFingerMoved = false;
-          // ペン描画中だった場合は中断して元に戻す
           if (isDrawing) {
             isDrawing = false;
             activePointerId = null;
@@ -695,8 +682,8 @@
     canvas.addEventListener('pointerup', endDraw);
     canvas.addEventListener('pointercancel', endDraw);
 
-    // --- 手書き文字列全体をGeminiに送信 ---
-    function wholeStrokesToBase64Png() {
+    // 手書き全体を一定サイズに正規化してPNG化
+    function wholeStrokesToNormalizedPng() {
       if (!strokes.length) return '';
       let minX = Infinity, maxX = -Infinity, minY = Infinity, maxY = -Infinity;
       strokes.forEach(s => {
@@ -709,38 +696,51 @@
       });
       if (!isFinite(minX)) return '';
 
-      const pad = 36;
-      const cw = Math.max(80, (maxX - minX) + pad * 2);
-      const ch = Math.max(60, (maxY - minY) + pad * 2);
+      const rawW = Math.max(20, maxX - minX);
+      const rawH = Math.max(20, maxY - minY);
+      const targetHeight = 160;
+      const scale = Math.min(3.5, Math.max(1.0, targetHeight / rawH));
+      const pad = 32;
+      const cw = Math.max(120, Math.ceil(rawW * scale + pad * 2));
+      const ch = Math.max(120, Math.ceil(rawH * scale + pad * 2));
+
       const offCanvas = document.createElement('canvas');
-      offCanvas.width = cw * 2;
-      offCanvas.height = ch * 2;
+      offCanvas.width = cw;
+      offCanvas.height = ch;
       const offCtx = offCanvas.getContext('2d');
-      offCtx.scale(2, 2);
       offCtx.fillStyle = '#FFFFFF';
       offCtx.fillRect(0, 0, cw, ch);
       offCtx.strokeStyle = '#000000';
-      offCtx.lineWidth = 3.5;
+      offCtx.lineWidth = 5;
       offCtx.lineCap = 'round';
       offCtx.lineJoin = 'round';
+
+      const mapPt = (p) => ({
+        x: (p.x - minX) * scale + pad,
+        y: (p.y - minY) * scale + pad
+      });
 
       strokes.forEach(s => {
         const pts = s.points;
         if (!pts || pts.length < 2) return;
+        const p0 = mapPt(pts[0]);
         offCtx.beginPath();
-        offCtx.moveTo(pts[0].x - minX + pad, pts[0].y - minY + pad);
-        let mid = pts[0];
+        offCtx.moveTo(p0.x, p0.y);
+        let mid = p0;
         for (let i = 1; i < pts.length; i++) {
-          const nextMid = { x: (pts[i - 1].x + pts[i].x) / 2, y: (pts[i - 1].y + pts[i].y) / 2 };
-          offCtx.moveTo(mid.x - minX + pad, mid.y - minY + pad);
-          offCtx.quadraticCurveTo(pts[i - 1].x - minX + pad, pts[i - 1].y - minY + pad, nextMid.x - minX + pad, nextMid.y - minY + pad);
+          const pi = mapPt(pts[i]);
+          const nextMid = { x: (p0.x + pi.x) / 2, y: (p0.y + pi.y) / 2 };
+          offCtx.moveTo(mid.x, mid.y);
+          offCtx.quadraticCurveTo(p0.x, p0.y, nextMid.x, nextMid.y);
           offCtx.stroke();
           mid = nextMid;
+          p0.x = pi.x;
+          p0.y = pi.y;
         }
-        const last = pts[pts.length - 1];
+        const last = mapPt(pts[pts.length - 1]);
         offCtx.beginPath();
-        offCtx.moveTo(mid.x - minX + pad, mid.y - minY + pad);
-        offCtx.lineTo(last.x - minX + pad, last.y - minY + pad);
+        offCtx.moveTo(mid.x, mid.y);
+        offCtx.lineTo(last.x, last.y);
         offCtx.stroke();
       });
 
@@ -756,6 +756,7 @@
         body: JSON.stringify({
           imageBase64: base64Image,
           mimeType: 'image/png',
+          strokes,
           targetWord,
           prompt: 'Read the handwritten English word in this image. Return ONLY the recognized English word (lowercase letters a-z only) with no extra text.'
         })
@@ -770,7 +771,7 @@
       if (!isWriteMode || !strokes.length || isRecognizing) return;
       isRecognizing = true;
       try {
-        const base64Image = wholeStrokesToBase64Png();
+        const base64Image = wholeStrokesToNormalizedPng();
         if (!base64Image || !GEMINI_PROXY_ENDPOINT) return;
 
         const recognized = await sendWholeImageToGemini(base64Image);
