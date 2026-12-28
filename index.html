@@ -75,12 +75,17 @@
 
     #drawCanvas { position: absolute; inset: 0; width: 100%; height: 100%; touch-action: none; cursor: crosshair; z-index: 2; }
 
-    .ocr-status {
+    /* 右上に小さく表示するフォント化文字列 */
+    .font-preview-badge {
       position: absolute; top: 8px; right: 12px; max-width: 75%;
-      font-size: 0.85rem; color: var(--line-color);
+      font-family: "Zen Kaku Gothic New", sans-serif;
+      font-size: 0.78rem; font-weight: 700; letter-spacing: 0.04em;
+      color: var(--text-color); background-color: var(--color-gray);
+      padding: 2px 8px; border-radius: 6px;
       pointer-events: none; opacity: 0.92; z-index: 3;
       text-align: right; white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
     }
+    .font-preview-badge:empty { display: none; }
 
     .content-area { flex: 2; padding: 0 16px 16px; overflow-y: auto; display: flex; flex-direction: column; gap: 12px; position: relative; }
     .meaning-tap-left, .meaning-tap-right {
@@ -121,7 +126,7 @@
   <div class="header-area">
     <div id="mainDisplay" class="title-card">
       <span id="notebookTitleText"></span>
-      <span id="versionTag" class="version-tag">v1.1.0</span>
+      <span id="versionTag" class="version-tag">v1.1.1</span>
     </div>
     <div id="writeArea" class="write-area">
       <svg class="guidelines-svg" viewBox="0 0 100 100" preserveAspectRatio="none">
@@ -131,7 +136,7 @@
         <line x1="5" y1="68" x2="95" y2="68" class="dash-line" vector-effect="non-scaling-stroke" />
       </svg>
       <canvas id="drawCanvas"></canvas>
-      <div id="ocrStatus" class="ocr-status"></div>
+      <div id="fontPreview" class="font-preview-badge"></div>
     </div>
   </div>
   <div id="contentContainer" class="content-area">
@@ -156,7 +161,7 @@
     const writeAreaEl = document.getElementById('writeArea');
     const canvas = document.getElementById('drawCanvas');
     const ctx = canvas.getContext('2d');
-    const ocrStatusEl = document.getElementById('ocrStatus');
+    const fontPreviewEl = document.getElementById('fontPreview');
     const notebookTitleTextEl = document.getElementById('notebookTitleText');
     const versionTagEl = document.getElementById('versionTag');
 
@@ -485,13 +490,17 @@
       });
     }
 
+    function setFontPreview(text) {
+      fontPreviewEl.innerText = text || '';
+    }
+
     function clearAllWriteContent() {
       strokes = [];
       activeStroke = null;
       activePointerId = null;
       isDrawing = false;
       clearTimeout(recognizeTimer);
-      ocrStatusEl.innerText = '';
+      setFontPreview('');
       redrawAllStrokes();
     }
 
@@ -500,7 +509,7 @@
       strokes.pop();
       redrawAllStrokes();
       if (!strokes.length) {
-        ocrStatusEl.innerText = '';
+        setFontPreview('');
         clearTimeout(recognizeTimer);
       } else {
         scheduleRecognition();
@@ -517,7 +526,7 @@
     function scheduleRecognition() {
       clearTimeout(recognizeTimer);
       if (!strokes.length) {
-        ocrStatusEl.innerText = '';
+        setFontPreview('');
         return;
       }
       recognizeTimer = setTimeout(recognizeAndSpellCheckWithGemini, 850);
@@ -611,7 +620,6 @@
       if (!isDrawing || e.pointerId !== activePointerId) return;
       e.preventDefault();
 
-      // iPadOS/Apple Pencil向け：coalescedEventsがあれば中間座標をまとめて描画
       const events = typeof e.getCoalescedEvents === 'function' ? e.getCoalescedEvents() : [e];
       for (const ev of events) {
         const pt = getCanvasPos(ev);
@@ -751,6 +759,14 @@
       return offCanvas.toDataURL('image/png').split(',')[1];
     }
 
+    // ストローク数から簡易的なフォント化文字列を生成（Gemini未設定時の表示用）
+    function buildFallbackFontString() {
+      const target = activeWords[currentWordIndex]?.word.toLowerCase().replace(/[^a-z'-]/g, '') || '';
+      if (!target || !strokes.length) return '';
+      const approxLen = Math.min(target.length, Math.max(1, Math.ceil(strokes.length / 1.5)));
+      return target.slice(0, approxLen);
+    }
+
     async function sendToGeminiForSpellCheck(base64Image) {
       if (!GEMINI_PROXY_ENDPOINT) return null;
       const targetWord = activeWords[currentWordIndex]?.word || '';
@@ -774,7 +790,12 @@
       isRecognizing = true;
       try {
         const base64Image = wholeStrokesToNormalizedPng();
-        if (!base64Image || !GEMINI_PROXY_ENDPOINT) return;
+        if (!base64Image) return;
+
+        if (!GEMINI_PROXY_ENDPOINT) {
+          setFontPreview(buildFallbackFontString());
+          return;
+        }
 
         const result = await sendToGeminiForSpellCheck(base64Image);
         if (!result) return;
@@ -787,15 +808,15 @@
           ? result.isCorrect
           : (recognized && recognized === target);
 
+        const fontLabel = recognized || (isCorrect ? target : '');
+        const hint = result.spellNote || result.hint || '';
+        setFontPreview(hint && !isCorrect ? `${fontLabel} (${hint})` : fontLabel);
+
         if (isCorrect) {
-          ocrStatusEl.innerText = recognized || target;
           writeAreaEl.classList.add('correct-flash');
           setTimeout(() => {
             if (isWriteMode) goToNextWord();
           }, 250);
-        } else {
-          const hint = result.spellNote || result.hint || '';
-          ocrStatusEl.innerText = hint ? `${recognized || '?'} (${hint})` : (recognized || '');
         }
       } catch (e) {
         // 通信失敗時は表示を維持
